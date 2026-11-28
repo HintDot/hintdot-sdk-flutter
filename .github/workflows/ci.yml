@@ -47,10 +47,15 @@ jobs:
   ios:
     runs-on: macos-latest
     steps:
+      # Flutter names a path plugin's Swift package after the folder that holds the plugin. Swift
+      # Package Manager refuses the build when that name differs from the package's own folder
+      # (ios/hintdot_flutter), so the checkout folder carries the plugin's name.
       - uses: actions/checkout@v4
+        with:
+          path: hintdot_flutter
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
       - run: flutter build ios --debug --no-codesign
-        working-directory: example
+        working-directory: hintdot_flutter/example
