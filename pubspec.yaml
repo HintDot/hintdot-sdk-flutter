@@ -1,0 +1,33 @@
+name: hintdot_flutter
+description: "HintDot SDK for Flutter apps: sessions, screens, events and Dart errors."
+version: 0.1.0
+homepage: https://hintdot.com
+repository: https://github.com/HintDot/hintdot-sdk-flutter
+issue_tracker: https://github.com/HintDot/hintdot-sdk-flutter/issues
+# Not on pub.dev yet: install from git (README). Remove this line to publish.
+publish_to: none
+
+# The oldest Flutter the package is meant for. Only the bundled Flutter is tested so far.
+environment:
+  sdk: ">=3.6.0 <4.0.0"
+  flutter: ">=3.27.0"
+
+# No third-party package in what an app ships: the device facts come from
+# this plugin's own native part.
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.hintdot.hintdot_flutter
+        pluginClass: HintDotFlutterPlugin
+      ios:
+        pluginClass: HintDotFlutterPlugin

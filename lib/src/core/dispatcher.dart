@@ -1,0 +1,181 @@
+import 'dart:convert';
+import 'dart:math';
+
+import 'event_queue.dart';
+import 'hintdot_event.dart';
+import 'host.dart';
+import 'send_policy.dart';
+
+/// Where and how a [Dispatcher] sends.
+final class DispatcherSettings {
+  /// Settings. See the fields.
+  const DispatcherSettings({
+    required this.url,
+    required this.apiKey,
+    required this.sdk,
+    required this.debug,
+    required this.interval,
+  });
+
+  /// The ingestion URL, `…/api/v1/events`.
+  final String url;
+
+  /// The app's ingestion key.
+  final String apiKey;
+
+  /// The SDK and its version, `flutter/0.1.0`: marks the batch as an SDK's.
+  final String sdk;
+
+  /// True for debug and profile builds and emulators: the server hides them in reports.
+  final bool debug;
+
+  /// How often to look for queued batches while nothing else asks for a send.
+  final Duration interval;
+}
+
+/// Sends the queue's batches, oldest first and one request at a time, and applies [SendPolicy]
+/// to each answer, as the Unity SDK's `Dispatcher`. The envelope is built at each attempt, so
+/// `sent_at` is always that attempt's device time: the server corrects the device clock from it.
+final class Dispatcher {
+  /// A dispatcher of [queue] through [transport].
+  Dispatcher(this._queue, this._transport, this._clock, this._log, this._random, this._settings);
+
+  final EventQueue _queue;
+  final HintDotTransport _transport;
+  final HintDotClock _clock;
+  final HintDotLog _log;
+  final Random _random;
+  final DispatcherSettings _settings;
+
+  bool _inFlight = false;
+  bool _stopped = false;
+  int _failures = 0;
+  DateTime _nextLook = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+  DateTime _backoffUntil = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+
+  /// True once the server answered 401: nothing is sent until the next launch. The queue is kept.
+  bool get stopped => _stopped;
+
+  /// True while a request is on the wire.
+  bool get inFlight => _inFlight;
+
+  /// Starts an attempt when one is due: the interval has passed or [flush] was called, no backoff
+  /// runs, no request is in flight. Seals the batch being filled first, so the newest events go
+  /// too. Completes when the attempt's answer is applied. Never throws.
+  Future<void> tick() async {
+    final now = _clock.utcNow;
+    if (_inFlight || _stopped || now.isBefore(_backoffUntil) || now.isBefore(_nextLook)) {
+      return;
+    }
+    _nextLook = now.add(_settings.interval);
+    _queue.seal();
+    final file = _queue.oldest();
+    if (file == null) {
+      return;
+    }
+    _inFlight = true;
+    HttpResult result;
+    try {
+      result = await _transport.post(_settings.url, _body(file, now));
+    } on Object catch (e) {
+      result = const HttpResult(0);
+      _log.warn('Sending failed: $e');
+    }
+    _inFlight = false;
+    _onAnswer(file, result);
+  }
+
+  /// Makes the next [tick] send without waiting for the interval. A running backoff is kept.
+  void flush() {
+    _nextLook = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+  }
+
+  /// Forgets the backoff: the queue was cleared.
+  void reset() {
+    _failures = 0;
+    _backoffUntil = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+  }
+
+  /// The events the server stored the batch without, named in its answer as
+  /// `refused: [{index, reason, field}]`, index into the batch's events. One warning each, so a rule
+  /// the device does not check (or a newer one) still shows in the console. A body of another shape
+  /// is ignored: the batch was taken either way.
+  void _logRefused(QueuedFile file, String? body) {
+    if (body == null || body.isEmpty) return;
+    Object? answer;
+    try {
+      answer = jsonDecode(body);
+    } on FormatException {
+      return;
+    }
+    final data = answer is Map ? answer['data'] : null;
+    final refused = data is Map ? data['refused'] : null;
+    if (refused is! List) return;
+    for (final entry in refused) {
+      if (entry is! Map) continue;
+      final index = entry['index'];
+      final name = index is int && index >= 0 && index < file.lines.length ? _eventName(file.lines[index]) : null;
+      final reason = entry['reason'] is String ? entry['reason'] as String : null;
+      final field = entry['field'] is String ? entry['field'] as String : '';
+      _log.warn('The server refused the event "${name ?? '?'}": ${reason ?? 'unknown reason'}'
+          '${field.isEmpty ? '' : ' ($field)'}.');
+    }
+  }
+
+  static String? _eventName(String line) {
+    try {
+      final event = jsonDecode(line);
+      return event is Map && event['name'] is String ? event['name'] as String : null;
+    } on FormatException {
+      return null;
+    }
+  }
+
+  void _onAnswer(QueuedFile file, HttpResult result) {
+    final decision = SendPolicy.decide(result, _failures + 1, _random);
+    final now = _clock.utcNow;
+    switch (decision.action) {
+      case SendAction.delete:
+        _logRefused(file, result.body);
+        _queue.delete(file);
+      case SendAction.drop:
+        _log.warn('The server rejected a batch of ${file.lines.length} event(s) with HTTP '
+            '${result.status}; it was dropped.');
+        _queue.delete(file);
+      case SendAction.split:
+        if (!_queue.split(file)) {
+          _log.warn('An event is larger than the server accepts (HTTP 413); it was dropped.');
+          _queue.delete(file);
+        }
+      case SendAction.stop:
+        _log.warn('The server does not know this API key (HTTP 401). Sending stops until the next '
+            'launch; queued events are kept.');
+        _stopped = true;
+        return;
+      case SendAction.retry:
+        _failures++;
+        _backoffUntil = now.add(decision.delay);
+        return;
+    }
+    /* Answered: the rest of a backlog goes at the next tick, new events at the interval. */
+    _failures = 0;
+    _backoffUntil = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    _nextLook = _queue.hasSealed() ? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true) : now.add(_settings.interval);
+  }
+
+  String _body(QueuedFile file, DateTime now) {
+    final text = StringBuffer()
+      ..write('{"api_key":')
+      ..write(jsonEncode(_settings.apiKey))
+      ..write(',"sent_at":')
+      ..write(jsonEncode(HintDotEvent.iso(now)))
+      ..write(',"sdk":')
+      ..write(jsonEncode(_settings.sdk))
+      ..write(',"debug":')
+      ..write(_settings.debug ? 'true' : 'false')
+      ..write(',"events":[')
+      ..writeAll(file.lines, ',')
+      ..write(']}');
+    return text.toString();
+  }
+}

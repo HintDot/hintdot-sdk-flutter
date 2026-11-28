@@ -1,0 +1,58 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:hintdot_flutter/src/core/host.dart';
+
+/// A clock the test moves by hand.
+final class FakeClock implements HintDotClock {
+  FakeClock([DateTime? start]) : utcNow = start ?? DateTime.utc(2026, 11, 23, 12);
+
+  @override
+  DateTime utcNow;
+
+  void advance(Duration by) => utcNow = utcNow.add(by);
+}
+
+/// Records every request and answers with [status].
+final class FakeTransport implements HintDotTransport {
+  int status = 200;
+  Duration? retryAfter;
+  String? answer;
+  final List<Map<String, Object?>> bodies = [];
+
+  @override
+  Future<HttpResult> post(String url, String body) async {
+    bodies.add(jsonDecode(body) as Map<String, Object?>);
+    return HttpResult(status, retryAfter, answer);
+  }
+
+  /// Every event sent so far, in order.
+  List<Map<String, Object?>> get events =>
+      [for (final body in bodies) ...(body['events'] as List).cast<Map<String, Object?>>()];
+}
+
+/// Keeps the warnings.
+final class MemoryLog implements HintDotLog {
+  final List<String> warnings = [];
+
+  @override
+  void warn(String message) => warnings.add(message);
+}
+
+/// A fresh folder under the system temp, deleted by [dispose].
+final class TempDir {
+  TempDir() : path = Directory.systemTemp.createTempSync('hintdot_flutter_test').path;
+
+  final String path;
+
+  void dispose() {
+    final dir = Directory(path);
+    if (dir.existsSync()) {
+      dir.deleteSync(recursive: true);
+    }
+  }
+}
+
+/// A seeded random source, so ids and jitter repeat between runs.
+Random seeded() => Random(7);

@@ -1,0 +1,20 @@
+include: package:flutter_lints/flutter.yaml
+
+# A missing doc on public API is an error, as TreatWarningsAsErrors makes it in the Unity SDK.
+# Tests are exempt.
+analyzer:
+  errors:
+    public_member_api_docs: error
+  exclude:
+    - build/**
+    - android/**
+    - ios/**
+    - example/build/**
+    - web/**
+    - windows/**
+    - macos/**
+    - linux/**
+
+linter:
+  rules:
+    public_member_api_docs: true

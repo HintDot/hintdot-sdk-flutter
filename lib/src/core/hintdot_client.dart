@@ -1,0 +1,493 @@
+import 'dart:io';
+
+import 'anonymous_id.dart';
+import 'dispatcher.dart';
+import 'error_filter.dart';
+import 'event_queue.dart';
+import 'event_rules.dart';
+import 'hintdot_config.dart';
+import 'hintdot_event.dart';
+import 'host.dart';
+import 'session_tracker.dart';
+import 'stack_frame.dart';
+import 'stack_parser.dart';
+import 'state_store.dart';
+import 'uuid_v7.dart';
+
+/// The engine-free SDK: consent, sessions, screens, automatic events, the disk queue and sending
+/// (the same client as the Unity SDK's `HintDotClient`). The Flutter layer owns one instance and forwards the app's lifecycle to it.
+///
+/// Call [start] once, then [tick] about every second, and [setActive] as the app goes to the
+/// background and back. Calls before [start] or after [quit] are ignored.
+///
+/// Both modes collect from [start] without an identifier. In full
+/// mode [setConsent] with `true` adds an install id from then on, and `false` drops it with every
+/// event queued under it. Collecting goes on anonymously.
+///
+/// Never throws for bad input or I/O: problems go to [HintDotHost.log]. One isolate only.
+final class HintDotClient {
+  /// A client. Throws [ArgumentError] when the key, the endpoint or the data folder is empty.
+  HintDotClient(this._config, this._host) : _log = _host.log {
+    if (_config.apiKey.isEmpty || _config.endpoint.isEmpty) {
+      throw ArgumentError('An API key and an endpoint are required.');
+    }
+    if (_host.dataDirectory.isEmpty) {
+      throw ArgumentError('A data folder is required.');
+    }
+    directory = [_host.dataDirectory, 'hintdot', keyHash(_config.apiKey)].join(Platform.pathSeparator);
+    _store = StateStore(directory, _log);
+    queue = EventQueue('$directory${Platform.pathSeparator}queue', _host.clock, _log, _host.random);
+    var endpoint = _config.endpoint;
+    while (endpoint.endsWith('/')) {
+      endpoint = endpoint.substring(0, endpoint.length - 1);
+    }
+    _dispatcher = Dispatcher(
+      queue,
+      _host.transport,
+      _host.clock,
+      _log,
+      _host.random,
+      DispatcherSettings(
+        url: '$endpoint$ingestPath',
+        apiKey: _config.apiKey,
+        sdk: _config.sdk,
+        debug: _config.debug,
+        interval: _config.debug ? debugSendInterval : sendInterval,
+      ),
+    );
+    _parser = StackParser(inAppIncludes: _config.inAppIncludes, inAppExcludes: _config.inAppExcludes);
+  }
+
+  /// The ingestion path under [HintDotConfig.endpoint].
+  static const ingestPath = '/api/v1/events';
+
+  /// How often the open session is saved for recovery after a kill.
+  static const saveInterval = Duration(seconds: 10);
+
+  /// How often queued events are sent in a release build.
+  static const sendInterval = Duration(seconds: 30);
+
+  /// How often queued events are sent in a debug build.
+  static const debugSendInterval = Duration(seconds: 2);
+
+  /// The longest an active session goes without an event before a `heartbeat`: the server counts
+  /// a session silent after 90 seconds with no event.
+  static const heartbeatInterval = Duration(seconds: 30);
+
+  /// The event that opens a screen (`SdkEventNames.SCREEN_VIEW`).
+  static const screenViewEvent = 'screen_view';
+
+  final HintDotConfig _config;
+  final HintDotHost _host;
+  final HintDotLog _log;
+  final SessionTracker _tracker = SessionTracker();
+  final ErrorFilter _errors = ErrorFilter();
+  late final StateStore _store;
+  late final Dispatcher _dispatcher;
+  late final StackParser _parser;
+
+  /// This app key's folder: `state.json` and `queue/`.
+  late final String directory;
+
+  /// The queue, for diagnostics and tests.
+  late final EventQueue queue;
+
+  SdkState _state = SdkState();
+  bool _started = false;
+  bool _closed = false;
+  DateTime _lastSave = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+  DateTime _lastEmit = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+  String _screen = '';
+  int _screenEngagedAt = 0;
+
+  /// The user's stored consent answer.
+  HintDotConsent get consent => _state.consent;
+
+  /// True while the user has opted out of all collection ([setOptOut]).
+  bool get optedOut => _state.optedOut;
+
+  /// The screen the user is on, as the last [screenView] named it. Empty before the first.
+  String get screen => _screen;
+
+  /// Loads the stored state and, unless the user opted out, ends a session the previous run left
+  /// open (`reason: recovered`, `cause: unknown`: the OS kills a backgrounded app without a word)
+  /// and starts a new one. Idempotent.
+  void start() {
+    if (_started) {
+      return;
+    }
+    _started = true;
+    _state = _store.load();
+    if (_state.optedOut) {
+      queue.clear();
+      return;
+    }
+    _begin(_host.clock.utcNow);
+  }
+
+  /// Queues a custom event. Dropped with a warning when it breaks the server's rules, silently while
+  /// the user has opted out. [props] is copied.
+  void track(String name, [Map<String, Object?>? props]) {
+    if (!_open || !_collecting) {
+      return;
+    }
+    final check = EventRules.check(name, props);
+    if (check.props == null) {
+      _log.warn(check.problem!);
+      return;
+    }
+    _trackLocked(name, check.props!, _host.clock.utcNow);
+  }
+
+  /// The user opened the screen [name]. Sends `screen_view` only when the name differs from the
+  /// current screen, so going back to a screen is a view of it but a rebuild is not. The event
+  /// carries the screen left (`previous_screen`) and the foreground time spent on it
+  /// (`previous_engaged_ms`). Every later event carries [name] as its `screen_name`. A name over
+  /// [EventRules.maxScreenName] characters is cut with a warning. An empty one is ignored.
+  void screenView(String name) {
+    if (!_open || !_collecting) {
+      return;
+    }
+    var screen = name.trim();
+    if (screen.isEmpty || screen == _screen) {
+      return;
+    }
+    if (screen.length > EventRules.maxScreenName) {
+      _log.warn("Screen name '$screen' is longer than ${EventRules.maxScreenName} characters; it was cut.");
+      screen = EventRules.cut(screen, EventRules.maxScreenName);
+      if (screen == _screen) {
+        return;
+      }
+    }
+    final now = _host.clock.utcNow;
+    _ensureSession(now);
+    final previous = _screen;
+    final engaged = _tracker.engagedMs;
+    final spent = engaged - _screenEngagedAt;
+    _screen = screen;
+    _screenEngagedAt = engaged;
+    _trackLocked(screenViewEvent, {
+      if (previous.isNotEmpty) 'previous_screen': previous,
+      if (previous.isNotEmpty) 'previous_engaged_ms': spent < 0 ? 0 : spent,
+    }, now);
+  }
+
+  /// Queues an `error` event for an uncaught error: its stack parsed into `frames`
+  /// ([StackParser]), once per type and first in-app frame per session ([ErrorFilter]), at most
+  /// [ErrorFilter.maxPerSession] distinct ones. The type and message are cut to
+  /// [EventRules.maxValueLength], the stack to [EventRules.maxStackLength]. Ignored when
+  /// [HintDotConfig.reportErrors] is off.
+  void reportError(String type, String message, String stack) {
+    if (!_config.reportErrors || !_open || !_collecting) {
+      return;
+    }
+    final now = _host.clock.utcNow;
+    _ensureSession(now);
+    final sent = EventRules.cut(stack, EventRules.maxStackLength);
+    final frames = _parser.parse(sent);
+    final cutType = EventRules.cut(type, EventRules.maxValueLength);
+    final cutMessage = EventRules.cut(message, EventRules.maxValueLength);
+    if (!_errors.admit(cutType, cutMessage, frames)) {
+      return;
+    }
+    _trackLocked('error', {'message': cutMessage, 'type': cutType}, now, stack: sent, frames: frames);
+  }
+
+  /// Records the user's answer. It is stored, so later launches keep it. In full mode `true` gives
+  /// the install a new id and `first_launch`, and the open session goes on under it. `false` after
+  /// a `true` deletes the id, every queued event and the open session, and starts a new anonymous
+  /// one. In anonymous mode the answer changes nothing sent. Repeating the current answer does
+  /// nothing, and so does any answer while the user has opted out ([setOptOut]).
+  void setConsent(bool granted) {
+    final answer = granted ? HintDotConsent.granted : HintDotConsent.denied;
+    if (!_open || !_collecting || _state.consent == answer) {
+      return;
+    }
+    final now = _host.clock.utcNow;
+    final identified = _state.installId != null;
+    _state.consent = answer;
+    if (granted && _config.mode == HintDotMode.full) {
+      /* The session goes on: ending it here would read as the user quitting at the dialog. */
+      _state.installId = UuidV7.create(now, _host.random);
+      _state.anonId = null;
+      _state.anonWeek = null;
+      _state.sessionCount = _tracker.current != null ? 1 : 0;
+      _trackLocked('first_launch', {}, now);
+      _state.firstLaunchSent = true;
+      _store.save(_state);
+      _dispatcher.flush();
+      return;
+    }
+    if (!identified) {
+      _store.save(_state);
+      return;
+    }
+    /* Withdrawn: what was queued under the id goes with it. */
+    _tracker.end();
+    queue.clear();
+    _dispatcher.reset();
+    _state = SdkState()
+      ..consent = HintDotConsent.denied
+      ..version = _state.version
+      ..build = _state.build;
+    _startSession(now);
+    _dispatcher.flush();
+  }
+
+  /// The user's "do not count me", for an app's settings or privacy screen rather than the consent
+  /// dialog: the objection the consent-free anonymous collection must allow.
+  /// `true` deletes the queue, the install id, the consent answer and
+  /// the open session without sending a `session_end`, and stops all collection, on later launches
+  /// too. `false` starts again anonymously with a new session, as on a first launch with no answer.
+  /// Repeating the current choice does nothing.
+  void setOptOut(bool optedOut) {
+    if (!_open || _state.optedOut == optedOut) {
+      return;
+    }
+    if (optedOut) {
+      _tracker.end();
+      queue.clear();
+      _dispatcher.reset();
+      _state = SdkState()
+        ..optedOut = true
+        ..version = _state.version
+        ..build = _state.build;
+      _store.save(_state);
+      return;
+    }
+    _state.optedOut = false;
+    _begin(_host.clock.utcNow);
+  }
+
+  /// The app went to the background (`false`) or came back (`true`). Going away queues a
+  /// `heartbeat` with `focused: false`, saves the session and the queue and sends at once, because
+  /// the OS may kill a backgrounded app without a word. Coming back after 30 minutes ends the old
+  /// session and starts a new one. Completes when that send is answered.
+  Future<void> setActive(bool active) async {
+    if (!_open || !_collecting) {
+      return;
+    }
+    final now = _host.clock.utcNow;
+    final wasActive = _tracker.active;
+    final quietSince = _tracker.setActive(active, now);
+    if (quietSince != null) {
+      _endSession('timeout', quietSince);
+    }
+    if (active && _tracker.current == null) {
+      _startSession(now);
+      _dispatcher.flush();
+    } else if (!active && _tracker.current != null) {
+      if (wasActive) {
+        _heartbeat(false, now);
+      }
+      _saveSession(now);
+      queue.persist();
+      _dispatcher.flush();
+      await _dispatcher.tick();
+    } else if (active && !wasActive) {
+      _heartbeat(true, now);
+    }
+  }
+
+  /// The periodic tick: times the session out, saves it every [saveInterval], sends a `heartbeat`
+  /// when the active session queued nothing for [heartbeatInterval], writes the queue and sends
+  /// when a send is due. Completes when a started send is answered.
+  Future<void> tick() async {
+    if (!_open || !_collecting) {
+      return;
+    }
+    final now = _host.clock.utcNow;
+    final quietSince = _tracker.advance(now);
+    if (quietSince != null) {
+      _endSession('timeout', quietSince);
+    }
+    if (_tracker.current != null && now.difference(_lastSave) >= saveInterval) {
+      _saveSession(now);
+    }
+    if (_tracker.active && _tracker.current != null && now.difference(_lastEmit) >= heartbeatInterval) {
+      _heartbeat(true, now);
+    }
+    queue.persist();
+    await _dispatcher.tick();
+  }
+
+  /// Makes the next [tick] send without waiting for the interval.
+  void flush() => _dispatcher.flush();
+
+  /// The app is closing: queues `session_end` (`reason: quit`) and writes the queue. The next
+  /// launch sends it. Later calls are ignored.
+  void quit() {
+    if (!_started || _closed) {
+      return;
+    }
+    _closed = true;
+    if (_tracker.current != null) {
+      final now = _host.clock.utcNow;
+      final quietSince = _tracker.advance(now);
+      _endSession(quietSince != null ? 'timeout' : 'quit', quietSince ?? now);
+    }
+    queue.persist();
+  }
+
+  /// A short, stable name for [apiKey]'s folder: FNV-1a, 64 bits, as hex. One folder per key, so
+  /// two apps' queues never mix. Not a secret.
+  static String keyHash(String apiKey) {
+    var hash = 0xcbf29ce484222325;
+    for (final unit in apiKey.codeUnits) {
+      hash ^= unit;
+      hash = (hash * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF;
+    }
+    return hash.toUnsigned(64).toRadixString(16).padLeft(16, '0');
+  }
+
+  bool get _collecting => !_state.optedOut;
+
+  bool get _open => _started && !_closed;
+
+  void _begin(DateTime now) {
+    final left = _state.session;
+    if (left != null) {
+      /* Killed in the background or crashed: the session ends where it was last saved. */
+      final props = _sessionEndProps(left, left.lastActivity, 'recovered')..['cause'] = 'unknown';
+      _emit('session_end', props, left.lastActivity, left.id, left.nextSeq, essential: true, screen: '');
+      _state.session = null;
+    }
+    _startSession(now);
+    if (_state.installId != null && !_state.firstLaunchSent) {
+      _trackLocked('first_launch', {}, now);
+      _state.firstLaunchSent = true;
+    }
+    final version = _state.version;
+    final build = _state.build;
+    if (version != null && (version != _config.appVersion || (build ?? '') != _config.appBuild)) {
+      _trackLocked('app_update', {'previous_version': version, 'previous_build': build ?? ''}, now);
+    }
+    _state.version = _config.appVersion;
+    _state.build = _config.appBuild;
+    _store.save(_state);
+    _dispatcher.flush();
+  }
+
+  void _heartbeat(bool focused, DateTime now) {
+    final current = _tracker.current;
+    if (current == null) {
+      return;
+    }
+    _emit('heartbeat', {'focused': focused}, now, current.id, _tracker.nextSeq(), essential: false);
+    _dispatcher.flush();
+  }
+
+  void _trackLocked(String name, Map<String, Object?> props, DateTime now,
+      {String stack = '', List<StackFrame> frames = const []}) {
+    _ensureSession(now);
+    final current = _tracker.current!;
+    _emit(name, props, now, current.id, _tracker.nextSeq(), essential: false, stack: stack, frames: frames);
+  }
+
+  void _ensureSession(DateTime now) {
+    final quietSince = _tracker.advance(now);
+    if (quietSince != null) {
+      _endSession('timeout', quietSince);
+    }
+    if (_tracker.current == null) {
+      _startSession(now);
+    }
+  }
+
+  void _startSession(DateTime now) {
+    _tracker.begin(UuidV7.create(now, _host.random), now);
+    _errors.reset();
+    Map<String, Object?> device;
+    try {
+      device = Map.of(_host.deviceProps());
+    } on Object catch (e) {
+      _log.warn('Could not read the device properties: $e');
+      device = {};
+    }
+    if (_state.installId != null) {
+      _state.sessionCount++;
+    }
+    final check = EventRules.check('session_start', device);
+    if (check.problem != null) {
+      _log.warn(check.problem!);
+    }
+    final current = _tracker.current!;
+    _emit('session_start', check.props ?? {}, now, current.id, _tracker.nextSeq(), essential: true);
+    _saveSession(now);
+    if (_screen.isNotEmpty) {
+      /* The screen still on display opens the new session, so "where are they now" knows it. */
+      _screenEngagedAt = 0;
+      _emit(screenViewEvent, {}, now, current.id, _tracker.nextSeq(), essential: false);
+    }
+  }
+
+  void _endSession(String reason, DateTime at) {
+    final ended = _tracker.end();
+    if (ended == null) {
+      return;
+    }
+    _emit('session_end', _sessionEndProps(ended, at, reason), at, ended.id, ended.nextSeq, essential: true);
+    _state.session = null;
+    _store.save(_state);
+  }
+
+  void _saveSession(DateTime now) {
+    _state.session = _tracker.current;
+    _store.save(_state);
+    _lastSave = now;
+  }
+
+  void _emit(String name, Map<String, Object?> props, DateTime at, String sessionId, int seq,
+      {required bool essential, String stack = '', List<StackFrame> frames = const [], String? screen}) {
+    final event = HintDotEvent(
+      eventId: UuidV7.create(_host.clock.utcNow, _host.random),
+      name: name,
+      clientTime: at,
+      installId: _state.installId,
+      anonId: _anonIdFor(at),
+      sessionId: sessionId,
+      seq: seq,
+      appVersion: _config.appVersion,
+      appBuild: _config.appBuild,
+      screenName: screen ?? _screen,
+      platform: _config.platform,
+      engine: _config.engine,
+      engineVersion: _config.engineVersion,
+      sessionNum: _state.installId != null ? _state.sessionCount : 0,
+      props: props,
+      stack: stack,
+      frames: frames,
+    );
+    queue.append(event.toJson(), essential: essential);
+    _lastEmit = _host.clock.utcNow;
+  }
+
+  /*
+   * The anonymous id for an event at `at`. Null with an install id. A new id at the start of each UTC
+   * week (the period of the server's anonymisation salt), never for an older week: a session
+   * recovered from last week or a clock set back keeps the current id rather than making another.
+   */
+  String? _anonIdFor(DateTime at) {
+    if (_state.installId != null) {
+      return null;
+    }
+    final week = anonymousWeekOf(at);
+    if (_state.anonId == null || week.compareTo(_state.anonWeek ?? '') > 0) {
+      _state.anonId = UuidV7.create(_host.clock.utcNow, _host.random);
+      _state.anonWeek = week;
+      _store.save(_state);
+    }
+    return _state.anonId;
+  }
+
+  /* duration_ms spans session_start to session_end. engaged_ms is the part the app was in front. */
+  static Map<String, Object?> _sessionEndProps(SessionSnapshot ended, DateTime at, String reason) {
+    final duration = at.difference(ended.startedAt).inMilliseconds;
+    final span = duration < 0 ? 0 : duration;
+    return {
+      'duration_ms': span,
+      'engaged_ms': ended.engagedMs < span ? ended.engagedMs : span,
+      'reason': reason,
+    };
+  }
+}
