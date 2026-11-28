@@ -65,7 +65,7 @@ flutter analyze
 ```
 
 The Android part compiles with `flutter build apk --debug` in `example/`. The iOS part needs a Mac
-(`flutter build ios --no-codesign`).
+(`flutter build ios --debug --no-codesign`). CI builds both.
 
 ## Contributing and security
 

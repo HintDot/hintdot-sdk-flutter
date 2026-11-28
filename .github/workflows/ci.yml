@@ -1,5 +1,5 @@
 # Tests and analysis on every pull request and on main. The release tags (v0.1.0, v0.2.0-rc.1) run
-# them too. The iOS part needs a Mac and is not compiled here.
+# them too. The example app is built for Android and, on a macOS runner, for iOS without signing.
 #
 # Flutter is pinned to the version the SDK is built and tested with locally, so a new stable release
 # cannot fail CI by itself (new deprecations, a higher minimum Android Gradle Plugin). Moving to a
@@ -44,3 +44,18 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
       - run: flutter build apk --debug
         working-directory: example
+  ios:
+    runs-on: macos-latest
+    steps:
+      # Flutter names a path plugin's Swift package after the folder that holds the plugin. Swift
+      # Package Manager refuses the build when that name differs from the package's own folder
+      # (ios/hintdot_flutter), so the checkout folder carries the plugin's name.
+      - uses: actions/checkout@v4
+        with:
+          path: hintdot_flutter
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+      - run: flutter build ios --debug --no-codesign
+        working-directory: hintdot_flutter/example
