@@ -79,6 +79,27 @@ final class HintDotEvent {
   /// An `error`'s stack as frames, which the server groups it by. Empty otherwise, not sent.
   final List<StackFrame> frames;
 
+  /// This event under [installId] as session number [sessionNum] of the install, without an anonymous id:
+  /// how an event held before the user's consent is sent after a "yes".
+  HintDotEvent identified(String installId, int sessionNum) => HintDotEvent(
+        eventId: eventId,
+        name: name,
+        clientTime: clientTime,
+        sessionId: sessionId,
+        seq: seq,
+        appVersion: appVersion,
+        platform: platform,
+        installId: installId,
+        appBuild: appBuild,
+        screenName: screenName,
+        engine: engine,
+        engineVersion: engineVersion,
+        sessionNum: sessionNum,
+        props: props,
+        stack: stack,
+        frames: frames,
+      );
+
   /// The event as one line of JSON, without a line break.
   String toJson() => jsonEncode({
         'event_id': eventId,

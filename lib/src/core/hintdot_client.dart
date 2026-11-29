@@ -20,9 +20,11 @@ import 'uuid_v7.dart';
 /// Call [start] once, then [tick] about every second, and [setActive] as the app goes to the
 /// background and back. Calls before [start] or after [quit] are ignored.
 ///
-/// Both modes collect from [start] without an identifier. In full
-/// mode [setConsent] with `true` adds an install id from then on, and `false` drops it with every
-/// event queued under it. Collecting goes on anonymously.
+/// Full mode waits for the user's answer: until [setConsent] the events are held in memory only,
+/// nothing is written to disk or sent. `true` sends what was held under a new install id and collects
+/// from then on. `false` drops what was held, or the id and its queue after an earlier `true`, and
+/// stops collecting. Anonymous mode collects from [start] without an identifier, whatever the answer.
+/// [setOptOut] with `true` stops all collection in either mode.
 ///
 /// Never throws for bad input or I/O: problems go to [HintDotHost.log]. One isolate only.
 final class HintDotClient {
@@ -77,11 +79,18 @@ final class HintDotClient {
   /// The event that opens a screen (`SdkEventNames.SCREEN_VIEW`).
   static const screenViewEvent = 'screen_view';
 
+  /// The most events full mode holds in memory while it waits for the user's answer. Later ones are
+  /// dropped with one warning, except `session_start` and `session_end`: without them a "yes" would
+  /// send sessions with no start or end and number them wrong.
+  static const maxHeld = 1000;
+
   final HintDotConfig _config;
   final HintDotHost _host;
   final HintDotLog _log;
   final SessionTracker _tracker = SessionTracker();
   final ErrorFilter _errors = ErrorFilter();
+  final List<HintDotEvent> _held = [];
+  bool _heldFullWarned = false;
   late final StateStore _store;
   late final Dispatcher _dispatcher;
   late final StackParser _parser;
@@ -118,7 +127,7 @@ final class HintDotClient {
     }
     _started = true;
     _state = _store.load();
-    if (_state.optedOut) {
+    if (!_collecting) {
       queue.clear();
       return;
     }
@@ -143,9 +152,11 @@ final class HintDotClient {
   /// current screen, so going back to a screen is a view of it but a rebuild is not. The event
   /// carries the screen left (`previous_screen`) and the foreground time spent on it
   /// (`previous_engaged_ms`). Every later event carries [name] as its `screen_name`. A name over
-  /// [EventRules.maxScreenName] characters is cut with a warning. An empty one is ignored.
+  /// [EventRules.maxScreenName] characters is cut with a warning. An empty one is ignored. While
+  /// nothing is collected (a refusal, an opt-out) the name is only remembered: the session a later
+  /// yes or opt-in opens starts on the screen on display.
   void screenView(String name) {
-    if (!_open || !_collecting) {
+    if (!_open) {
       return;
     }
     var screen = name.trim();
@@ -158,6 +169,10 @@ final class HintDotClient {
       if (screen == _screen) {
         return;
       }
+    }
+    if (!_collecting) {
+      _screen = screen;
+      return;
     }
     final now = _host.clock.utcNow;
     _ensureSession(now);
@@ -194,51 +209,76 @@ final class HintDotClient {
   }
 
   /// Records the user's answer. It is stored, so later launches keep it. In full mode `true` gives
-  /// the install a new id and `first_launch`, and the open session goes on under it. `false` after
-  /// a `true` deletes the id, every queued event and the open session, and starts a new anonymous
-  /// one. In anonymous mode the answer changes nothing sent. Repeating the current answer does
-  /// nothing, and so does any answer while the user has opted out ([setOptOut]).
+  /// the install a new id: the events held since launch are queued under it, the open session goes
+  /// on, and `first_launch` follows. After an earlier `false` it starts a new session as a new
+  /// install. `false` drops the held events, or the id with every queued event and the open session
+  /// after an earlier `true`, sends nothing (no `session_end`) and stops collecting, on later
+  /// launches too. In anonymous mode the answer is stored and changes nothing sent. Repeating the
+  /// current answer does nothing, and so does any answer while the user has opted out ([setOptOut]).
   void setConsent(bool granted) {
     final answer = granted ? HintDotConsent.granted : HintDotConsent.denied;
-    if (!_open || !_collecting || _state.consent == answer) {
+    if (!_open || _state.optedOut || _state.consent == answer) {
       return;
     }
     final now = _host.clock.utcNow;
-    final identified = _state.installId != null;
-    _state.consent = answer;
-    if (granted && _config.mode == HintDotMode.full) {
-      /* The session goes on: ending it here would read as the user quitting at the dialog. */
-      _state.installId = UuidV7.create(now, _host.random);
-      _state.anonId = null;
-      _state.anonWeek = null;
-      _state.sessionCount = _tracker.current != null ? 1 : 0;
-      _trackLocked('first_launch', {}, now);
-      _state.firstLaunchSent = true;
-      _store.save(_state);
-      _dispatcher.flush();
-      return;
-    }
-    if (!identified) {
+    if (_config.mode == HintDotMode.anonymous) {
+      _state.consent = answer;
       _store.save(_state);
       return;
     }
-    /* Withdrawn: what was queued under the id goes with it. */
-    _tracker.end();
-    queue.clear();
-    _dispatcher.reset();
-    _state = SdkState()
-      ..consent = HintDotConsent.denied
-      ..version = _state.version
-      ..build = _state.build;
-    _startSession(now);
+    if (!granted) {
+      /* Refused or withdrawn: nothing held or queued leaves the device, and nothing more is collected. */
+      _tracker.end();
+      _dropHeld();
+      queue.clear();
+      _dispatcher.reset();
+      _state = SdkState()
+        ..consent = HintDotConsent.denied
+        ..version = _state.version
+        ..build = _state.build;
+      _store.save(_state);
+      return;
+    }
+    final waited = _state.consent == HintDotConsent.unknown;
+    _state
+      ..consent = HintDotConsent.granted
+      ..installId = UuidV7.create(now, _host.random)
+      ..anonId = null
+      ..anonWeek = null
+      ..firstLaunchSent = false
+      ..sessionCount = 0;
+    if (!waited) {
+      /* Collecting stopped at the "no": this is a new install from now on. */
+      _begin(now);
+      return;
+    }
+    /* The session goes on: ending it here would read as the user quitting at the dialog. */
+    _release();
+    _trackLocked('first_launch', {}, now);
+    _state.firstLaunchSent = true;
+    _saveSession(now);
     _dispatcher.flush();
   }
 
+  /* Queues the events held before the answer under the new install id, one install session per session among them. */
+  void _release() {
+    String? lastSession;
+    for (final held in _held) {
+      if (held.sessionId != lastSession) {
+        _state.sessionCount++;
+        lastSession = held.sessionId;
+      }
+      queue.append(held.identified(_state.installId!, _state.sessionCount).toJson(),
+          essential: EventQueue.isEssential(held.name));
+    }
+    _dropHeld();
+  }
+
   /// The user's "do not count me", for an app's settings or privacy screen rather than the consent
-  /// dialog: the objection the consent-free anonymous collection must allow.
-  /// `true` deletes the queue, the install id, the consent answer and
-  /// the open session without sending a `session_end`, and stops all collection, on later launches
-  /// too. `false` starts again anonymously with a new session, as on a first launch with no answer.
+  /// dialog: the objection anonymous mode must allow. In full mode a `false` answer to [setConsent]
+  /// already stops collecting. `true` deletes the held events, the queue, the install id, the consent
+  /// answer and the open session without sending a `session_end`, and stops all collection, on later
+  /// launches too. `false` starts again with a new session, as on a first launch with no answer.
   /// Repeating the current choice does nothing.
   void setOptOut(bool optedOut) {
     if (!_open || _state.optedOut == optedOut) {
@@ -246,6 +286,7 @@ final class HintDotClient {
     }
     if (optedOut) {
       _tracker.end();
+      _dropHeld();
       queue.clear();
       _dispatcher.reset();
       _state = SdkState()
@@ -256,6 +297,8 @@ final class HintDotClient {
       return;
     }
     _state.optedOut = false;
+    /* Saved here: in full mode _begin writes nothing until the user answers. */
+    _store.save(_state);
     _begin(_host.clock.utcNow);
   }
 
@@ -340,7 +383,18 @@ final class HintDotClient {
     return hash.toUnsigned(64).toRadixString(16).padLeft(16, '0');
   }
 
-  bool get _collecting => !_state.optedOut;
+  /* Full mode collects nothing after a "no". */
+  bool get _collecting =>
+      !_state.optedOut && !(_config.mode == HintDotMode.full && _state.consent == HintDotConsent.denied);
+
+  /* Full mode before the answer: events stay in memory, nothing reaches the disk or the network. */
+  bool get _waiting => _config.mode == HintDotMode.full && _state.consent == HintDotConsent.unknown;
+
+  void _save() {
+    if (!_waiting) {
+      _store.save(_state);
+    }
+  }
 
   bool get _open => _started && !_closed;
 
@@ -349,7 +403,7 @@ final class HintDotClient {
     if (left != null) {
       /* Killed in the background or crashed: the session ends where it was last saved. */
       final props = _sessionEndProps(left, left.lastActivity, 'recovered')..['cause'] = 'unknown';
-      _emit('session_end', props, left.lastActivity, left.id, left.nextSeq, essential: true, screen: '');
+      _emit('session_end', props, left.lastActivity, left.id, left.nextSeq, screen: '');
       _state.session = null;
     }
     _startSession(now);
@@ -364,7 +418,7 @@ final class HintDotClient {
     }
     _state.version = _config.appVersion;
     _state.build = _config.appBuild;
-    _store.save(_state);
+    _save();
     _dispatcher.flush();
   }
 
@@ -373,7 +427,7 @@ final class HintDotClient {
     if (current == null) {
       return;
     }
-    _emit('heartbeat', {'focused': focused}, now, current.id, _tracker.nextSeq(), essential: false);
+    _emit('heartbeat', {'focused': focused}, now, current.id, _tracker.nextSeq());
     _dispatcher.flush();
   }
 
@@ -381,7 +435,7 @@ final class HintDotClient {
       {String stack = '', List<StackFrame> frames = const []}) {
     _ensureSession(now);
     final current = _tracker.current!;
-    _emit(name, props, now, current.id, _tracker.nextSeq(), essential: false, stack: stack, frames: frames);
+    _emit(name, props, now, current.id, _tracker.nextSeq(), stack: stack, frames: frames);
   }
 
   void _ensureSession(DateTime now) {
@@ -412,12 +466,12 @@ final class HintDotClient {
       _log.warn(check.problem!);
     }
     final current = _tracker.current!;
-    _emit('session_start', check.props ?? {}, now, current.id, _tracker.nextSeq(), essential: true);
+    _emit('session_start', check.props ?? {}, now, current.id, _tracker.nextSeq());
     _saveSession(now);
     if (_screen.isNotEmpty) {
       /* The screen still on display opens the new session, so "where are they now" knows it. */
       _screenEngagedAt = 0;
-      _emit(screenViewEvent, {}, now, current.id, _tracker.nextSeq(), essential: false);
+      _emit(screenViewEvent, {}, now, current.id, _tracker.nextSeq());
     }
   }
 
@@ -426,19 +480,19 @@ final class HintDotClient {
     if (ended == null) {
       return;
     }
-    _emit('session_end', _sessionEndProps(ended, at, reason), at, ended.id, ended.nextSeq, essential: true);
+    _emit('session_end', _sessionEndProps(ended, at, reason), at, ended.id, ended.nextSeq);
     _state.session = null;
-    _store.save(_state);
+    _save();
   }
 
   void _saveSession(DateTime now) {
     _state.session = _tracker.current;
-    _store.save(_state);
+    _save();
     _lastSave = now;
   }
 
   void _emit(String name, Map<String, Object?> props, DateTime at, String sessionId, int seq,
-      {required bool essential, String stack = '', List<StackFrame> frames = const [], String? screen}) {
+      {String stack = '', List<StackFrame> frames = const [], String? screen}) {
     final event = HintDotEvent(
       eventId: UuidV7.create(_host.clock.utcNow, _host.random),
       name: name,
@@ -458,8 +512,29 @@ final class HintDotClient {
       stack: stack,
       frames: frames,
     );
-    queue.append(event.toJson(), essential: essential);
     _lastEmit = _host.clock.utcNow;
+    if (_waiting) {
+      _hold(event);
+      return;
+    }
+    queue.append(event.toJson(), essential: EventQueue.isEssential(name));
+  }
+
+  void _hold(HintDotEvent event) {
+    if (!EventQueue.isEssential(event.name) && _held.length >= maxHeld) {
+      if (!_heldFullWarned) {
+        _log.warn('No consent answer yet and $maxHeld events held: later ones are dropped until the user answers.');
+        _heldFullWarned = true;
+      }
+      return;
+    }
+    _held.add(event);
+  }
+
+  /* Empties the held events, so the next wait warns about the cap again. */
+  void _dropHeld() {
+    _held.clear();
+    _heldFullWarned = false;
   }
 
   /*
@@ -468,7 +543,7 @@ final class HintDotClient {
    * recovered from last week or a clock set back keeps the current id rather than making another.
    */
   String? _anonIdFor(DateTime at) {
-    if (_state.installId != null) {
+    if (_state.installId != null || _waiting) {
       return null;
     }
     final week = anonymousWeekOf(at);

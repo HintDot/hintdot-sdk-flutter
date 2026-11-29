@@ -7,13 +7,13 @@ import 'session_tracker.dart';
 
 /// The user's answer to the developer's consent dialog.
 enum HintDotConsent {
-  /// Not asked yet, or not answered.
+  /// Not asked yet, or not answered: full mode holds the events in memory until the answer.
   unknown,
 
   /// The user agreed.
   granted,
 
-  /// The user refused or withdrew: collecting goes on without an identifier.
+  /// The user refused or withdrew: full mode collects nothing, anonymous mode goes on as before.
   denied,
 }
 

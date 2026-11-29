@@ -143,9 +143,17 @@ final class Dispatcher {
             '${result.status}; it was dropped.');
         _queue.delete(file);
       case SendAction.split:
-        if (!_queue.split(file)) {
-          _log.warn('An event is larger than the server accepts (HTTP 413); it was dropped.');
-          _queue.delete(file);
+        switch (_queue.split(file)) {
+          case SplitOutcome.split:
+            break;
+          case SplitOutcome.singleEvent:
+            _log.warn('An event is larger than the server accepts (HTTP 413); it was dropped.');
+            _queue.delete(file);
+          case SplitOutcome.failed:
+            /* The batch stays whole: it is split at a later attempt, after a pause as for a failed send. */
+            _failures++;
+            _backoffUntil = now.add(SendPolicy.backoff(_failures, _random));
+            return;
         }
       case SendAction.stop:
         _log.warn('The server does not know this API key (HTTP 401). Sending stops until the next '
