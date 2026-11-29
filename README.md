@@ -27,7 +27,7 @@ Future<void> main() async {
 HintDot.track('item_bought', {'item': 'sword', 'price': 120});
 HintDot.screen('checkout');            // for a screen that is not a named route
 HintDot.reportError(error, stack);     // a caught error the Errors screen should show
-HintDot.setConsent(true);              // full mode: anonymous before this, an install id after
+HintDot.setConsent(true);              // full mode: nothing sent before this, an install id after
 HintDot.setOptOut(true);               // "do not count me" in settings: nothing is sent at all
 ```
 

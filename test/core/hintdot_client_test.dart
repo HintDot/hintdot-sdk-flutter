@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hintdot_flutter/src/core/event_rules.dart';
 import 'package:hintdot_flutter/src/core/hintdot_client.dart';
 import 'package:hintdot_flutter/src/core/hintdot_config.dart';
 import 'package:hintdot_flutter/src/core/host.dart';
@@ -52,8 +53,8 @@ void main() {
       );
 
   /* Sends everything queued and returns every event the server got, in order. */
-  Future<List<Map<String, Object?>>> sent(HintDotClient c) async {
-    for (var i = 0; i < 10 && c.queue.count() > 0; i++) {
+  Future<List<Map<String, Object?>>> sent(HintDotClient c, {int rounds = 10}) async {
+    for (var i = 0; i < rounds && c.queue.count() > 0; i++) {
       c.flush();
       await c.tick();
     }
@@ -79,19 +80,27 @@ void main() {
   });
 
   /* Scenario C1. */
-  test('full mode is anonymous until consent, then the same session goes on with an install id', () async {
+  test('full mode holds events in memory until the yes, then the same session goes on with an install id', () async {
     final c = client(mode: HintDotMode.full)..start();
     c.track('before');
+    clock.advance(const Duration(minutes: 2));
+    await c.tick();
+    expect(c.consent, HintDotConsent.unknown);
+    expect(c.queue.count(), 0, reason: 'nothing queued before the answer');
+    expect(transport.bodies, isEmpty, reason: 'nothing sent');
+    expect(File('${c.directory}/state.json').existsSync(), isFalse, reason: 'nothing on disk');
+
     c.setConsent(true);
     c.track('after');
     final events = await sent(c);
-    expect(names(events), ['session_start', 'before', 'first_launch', 'after']);
-    expect(events.take(2).any((e) => e.containsKey('install_id') || e.containsKey('session_num')), isFalse);
-    expect(events.last['install_id'], isA<String>());
-    expect(events[2]['install_id'], events.last['install_id']);
-    expect(events.last['session_num'], 1);
+    expect(names(events), ['session_start', 'before', 'heartbeat', 'first_launch', 'after']);
+    final id = events.first['install_id'];
+    expect(id, isA<String>());
+    expect(events.map((e) => e['install_id']), everyElement(id), reason: 'the held events too');
+    expect(events.any((e) => e.containsKey('anon_id')), isFalse);
+    expect(events.map((e) => e['session_num']), everyElement(1));
     expect(events.map((e) => e['session_id']).toSet(), hasLength(1), reason: 'one session');
-    expect(events.map((e) => e['seq']), [0, 1, 2, 3]);
+    expect(events.map((e) => e['seq']), [0, 1, 2, 3, 4]);
   });
 
   /* Scenario C1: the next launch keeps the id and counts its sessions. */
@@ -131,48 +140,132 @@ void main() {
   });
 
   /* Scenario C8. */
-  test('a yes, a withdrawal and an opt-out delete the anonymous id', () async {
-    final c = client(mode: HintDotMode.full)..start();
+  test('an opt-out deletes the anonymous id', () async {
+    final c = client()..start();
     final before = (await sent(c)).last['anon_id'] as String?;
-    expect(before, isNotNull, reason: 'full mode before the answer is anonymous');
-
-    c.setConsent(true);
-    c.track('a');
-    final identified = (await sent(c)).last;
-    expect(identified, isNot(contains('anon_id')), reason: 'the install id replaces it');
-    expect(File('${c.directory}/state.json').readAsStringSync(), isNot(contains(before)));
-
-    c.setConsent(false);
-    c.track('b');
-    final withdrawn = (await sent(c)).last['anon_id'] as String?;
-    expect(withdrawn, allOf(isNotNull, isNot(before)), reason: 'a new one, never the old one back');
-
+    expect(before, isNotNull);
     c.setOptOut(true);
-    expect(File('${c.directory}/state.json').readAsStringSync(), isNot(contains(withdrawn)));
+    expect(File('${c.directory}/state.json').readAsStringSync(), isNot(contains(before)));
     c.setOptOut(false);
     c.track('c');
-    expect((await sent(c)).last['anon_id'], isNot(withdrawn));
+    expect((await sent(c)).last['anon_id'], isNot(before), reason: 'a new one, never the old one back');
   });
 
   /* Scenario C3. */
-  test('a withdrawal deletes the id and its events, and collecting goes on anonymously', () async {
+  test('a withdrawal deletes the id and its events and stops collecting', () async {
     final c = client(mode: HintDotMode.full)..start();
     c.setConsent(true);
     c.track('a');
-    final identified = c.queue.count();
-    expect(identified, greaterThan(0));
+    expect(c.queue.count(), greaterThan(0));
     c.setConsent(false);
     c.track('b');
-    final events = await sent(c);
-    expect(names(events), ['session_start', 'b'], reason: 'the queue went with the id, a new session began');
-    expect(events.any((e) => e.containsKey('install_id') || e.containsKey('session_num')), isFalse);
+    clock.advance(const Duration(minutes: 2));
+    await c.tick();
     c.quit();
+    expect(c.queue.count(), 0, reason: 'the queue went with the id, no session_end, nothing new');
+    expect(transport.bodies, isEmpty);
+    expect(File('${c.directory}/state.json').readAsStringSync(), allOf(contains('denied'), isNot(contains('install_id":"'))));
+
     final next = client(mode: HintDotMode.full)..start();
     next.track('c');
+    await next.tick();
     expect(next.consent, HintDotConsent.denied);
-    final later = await sent(next);
-    expect(names(later), contains('c'));
-    expect(later.any((e) => e.containsKey('install_id')), isFalse, reason: 'the next launch stays anonymous');
+    expect(next.queue.count(), 0, reason: 'the next launch collects nothing either');
+    expect(transport.bodies, isEmpty);
+  });
+
+  /* Scenario C3: a "no" before any answer drops what was held. */
+  test('a no before any yes drops the held events and sends nothing', () async {
+    final c = client(mode: HintDotMode.full)..start();
+    c.track('a');
+    c.setConsent(false);
+    c.track('b');
+    clock.advance(const Duration(minutes: 2));
+    await c.tick();
+    c.quit();
+    expect(c.queue.count(), 0);
+    expect(transport.bodies, isEmpty);
+    expect(c.consent, HintDotConsent.denied);
+  });
+
+  /* Scenario C9. */
+  test('quitting before the answer leaves nothing and the next launch waits again', () async {
+    final first = client(mode: HintDotMode.full)..start();
+    first.track('a');
+    first.quit();
+    expect(first.queue.count(), 0);
+    expect(File('${first.directory}/state.json').existsSync(), isFalse);
+
+    final next = client(mode: HintDotMode.full)..start();
+    next.setConsent(true);
+    final events = await sent(next);
+    expect(names(events), ['session_start', 'first_launch'], reason: 'no recovered session from the first run');
+    expect(events.map((e) => e['session_num']), everyElement(1));
+  });
+
+  /* Scenario C10. */
+  test('held events are capped with one warning', () async {
+    final c = client(mode: HintDotMode.full)..start();
+    for (var i = 0; i < HintDotClient.maxHeld + 10; i++) {
+      c.track('e');
+    }
+    c.setConsent(true);
+    expect(c.queue.count(), HintDotClient.maxHeld + 1, reason: 'the held ones, then first_launch');
+    expect(log.warnings.where((w) => w.contains('held')), hasLength(1));
+
+    c.setOptOut(true);
+    c.setOptOut(false);
+    for (var i = 0; i < HintDotClient.maxHeld + 10; i++) {
+      c.track('e');
+    }
+    expect(log.warnings.where((w) => w.contains('held')), hasLength(2), reason: 'the next wait warns again');
+  });
+
+  /* Scenario C10: a full hold keeps the session starts and ends, so a yes numbers every session. */
+  test('a full hold still keeps every session start and end', () async {
+    final c = client(mode: HintDotMode.full)..start();
+    for (var i = 0; i < HintDotClient.maxHeld + 10; i++) {
+      c.track('e');
+    }
+    await c.setActive(false);
+    clock.advance(const Duration(minutes: 31));
+    await c.setActive(true);
+    c.setConsent(true);
+    final events = await sent(c, rounds: 100);
+    expect(events, hasLength(HintDotClient.maxHeld + 3), reason: 'the held ones, the new start and end, first_launch');
+    List<Map<String, Object?>> session(String id) =>
+        events.where((e) => e['session_id'] == id).toList();
+    final ids = events.map((e) => e['session_id'] as String).toSet();
+    expect(ids, hasLength(2));
+    final secondId = events.firstWhere((e) => e['name'] == 'first_launch')['session_id'] as String;
+    final first = session(ids.firstWhere((id) => id != secondId));
+    final second = session(secondId);
+    expect(names(first).first, 'session_start');
+    expect(names(first).last, 'session_end');
+    expect(first.last['props'], containsPair('reason', 'timeout'));
+    expect(first.map((e) => e['session_num']), everyElement(1));
+    expect(names(second), ['session_start', 'first_launch']);
+    expect(second.map((e) => e['session_num']), everyElement(2));
+    expect(second.map((e) => e['seq']), [0, 1]);
+  });
+
+  /* Scenarios C10 and Q5: held events past the queue's size cap still leave every session start and end. */
+  test('held events past the queue cap keep every session start and end', () async {
+    final c = client(mode: HintDotMode.full)..start();
+    /* The largest props the rules allow, two bytes a character: 1000 of them are over the 10 MB cap. */
+    final props = {for (var i = 0; i < EventRules.maxProps; i++) 'p$i': 'я' * EventRules.maxValueLength};
+    for (var i = 0; i < HintDotClient.maxHeld; i++) {
+      c.track('e', props);
+    }
+    await c.setActive(false);
+    clock.advance(const Duration(minutes: 31));
+    await c.setActive(true);
+    c.setConsent(true);
+    final events = await sent(c, rounds: 100);
+    expect(events.length, lessThan(HintDotClient.maxHeld), reason: 'the cap made room');
+    expect(names(events).where((n) => n == 'session_start'), hasLength(2));
+    expect(names(events).where((n) => n == 'session_end'), hasLength(1));
+    expect(names(events).where((n) => n == 'first_launch'), hasLength(1));
   });
 
   /* Scenario C6. */
@@ -202,27 +295,28 @@ void main() {
   });
 
   /* Scenario C6: opting back in. */
-  test('opting back in starts anonymously with a new session', () async {
-    final c = client(mode: HintDotMode.full)..start();
-    c.setConsent(true);
-    c.setOptOut(true);
-    c.setOptOut(false);
-    c.track('a');
-    final events = await sent(c);
+  test('opting back in starts a new session as a first launch', () async {
+    final a = client()..start();
+    a.setOptOut(true);
+    a.setOptOut(false);
+    a.track('a');
+    final events = await sent(a);
     expect(names(events), ['session_start', 'a']);
     expect(events.any((e) => e.containsKey('install_id')), isFalse);
-    expect(c.consent, HintDotConsent.unknown);
-  });
+    a.quit();
 
-  /* Scenario C3: a "no" before any "yes" has nothing to delete. */
-  test('a no before any yes keeps the session', () async {
-    final c = client(mode: HintDotMode.full)..start();
-    c.track('a');
-    c.setConsent(false);
-    c.track('b');
-    final events = await sent(c);
-    expect(names(events), ['session_start', 'a', 'b']);
-    expect(events.map((e) => e['session_id']).toSet(), hasLength(1));
+    final other = TempDir();
+    addTearDown(other.dispose);
+    final f = client(mode: HintDotMode.full, dataDirectory: other.path)..start();
+    f.setConsent(true);
+    f.setOptOut(true);
+    f.setOptOut(false);
+    f.track('a');
+    expect(f.consent, HintDotConsent.unknown, reason: 'the dialog may be shown again');
+    expect(f.queue.count(), 0, reason: 'full mode waits for the answer again');
+    f.quit();
+    final next = client(mode: HintDotMode.full, dataDirectory: other.path)..start();
+    expect(next.optedOut, isFalse, reason: 'opting back in is kept by the next launch');
   });
 
   test('a bad name is a warning, not an event', () {
@@ -337,6 +431,7 @@ void main() {
     expect(log.warnings.single, contains('longer than 128'));
   });
 
+  /* Scenario C4. */
   test('consent given again after a refusal starts a new install', () async {
     final c = client(mode: HintDotMode.full)..start();
     c.setConsent(true);
@@ -349,6 +444,46 @@ void main() {
     expect(again['install_id'], isNot(first));
     expect(names(transport.events).where((n) => n == 'first_launch'), hasLength(2),
         reason: 'the refusal forgot the install');
+  });
+
+  /* Scenario V3: a refusal, then a yes. */
+  test('a yes after a refusal opens the session on the screen on display', () async {
+    final c = client(mode: HintDotMode.full)..start();
+    c.screenView('/old');
+    c.setConsent(false);
+    c.screenView('/current');
+    expect(c.screen, '/current');
+    c.setConsent(true);
+    final events = await sent(c);
+    expect(names(events), ['session_start', 'screen_view', 'first_launch']);
+    expect(events.map((e) => e['screen_name']), everyElement('/current'));
+    expect(props(events[1]), isEmpty, reason: 'nothing was collected on the screens before');
+  });
+
+  /* Scenario V3: a refusal stored by an earlier launch. */
+  test('a yes on a launch after a refusal opens the session on the screen on display', () async {
+    client(mode: HintDotMode.full)
+      ..start()
+      ..setConsent(false)
+      ..quit();
+    final next = client(mode: HintDotMode.full)..start();
+    next.screenView('/current');
+    next.setConsent(true);
+    final events = await sent(next);
+    expect(names(events), ['session_start', 'screen_view', 'first_launch']);
+    expect(events.map((e) => e['screen_name']), everyElement('/current'));
+  });
+
+  /* Scenario V3: an opt-out, then opting back in. */
+  test('opting back in opens the session on the screen on display', () async {
+    final c = client()..start();
+    c.screenView('/old');
+    c.setOptOut(true);
+    c.screenView('/current');
+    c.setOptOut(false);
+    final events = await sent(c);
+    expect(names(events), ['session_start', 'screen_view'], reason: 'the opt-out dropped what came before');
+    expect(events.map((e) => e['screen_name']), everyElement('/current'));
   });
 
   test('anonymous consent keeps the open session', () async {
@@ -436,13 +571,13 @@ void main() {
   });
 
   /* Scenario S6. */
-  test('full mode sends heartbeats before the player answers, without an install id', () async {
+  test('full mode holds heartbeats before the player answers and sends them after a yes', () async {
     final c = client(mode: HintDotMode.full)..start();
-    await sent(c);
     clock.advance(HintDotClient.heartbeatInterval);
     await c.tick();
-    expect(transport.events.last['name'], 'heartbeat');
-    expect(transport.events.last, isNot(contains('install_id')));
+    expect(transport.bodies, isEmpty);
+    c.setConsent(true);
+    expect(names(await sent(c)), ['session_start', 'heartbeat', 'first_launch']);
   });
 
   /* Scenario H2: analytics never breaks the app, even when nothing can be written. */

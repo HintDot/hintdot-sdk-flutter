@@ -1,11 +1,12 @@
 /// How the SDK identifies the user.
 enum HintDotMode {
-  /// Anonymous from the start, as [anonymous]. An install id once the user agrees (retention and
-  /// returning users), dropped again when they withdraw.
+  /// Waits for the user's answer: nothing is stored or sent before it. An install id once the user
+  /// agrees (retention and returning users). Nothing at all after a refusal or a withdrawal.
   full,
 
   /// Never an identifier on the device, whatever the user answers: the server counts users by a
-  /// salted hash. No retention.
+  /// salted hash. No retention. Every user from the start: the developer's choice for the whole app,
+  /// which needs a consent-free legal basis, never a fallback after a user's refusal.
   anonymous,
 }
 

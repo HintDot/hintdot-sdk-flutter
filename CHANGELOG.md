@@ -1,7 +1,20 @@
 ## 0.1.0
 
-* First public release: disk queue and batches, sessions from the app lifecycle with recovery of a
-  lost end, `heartbeat`, consent modes with an anonymous id renewed each UTC week and an opt-out,
-  `screen_view` from a `NavigatorObserver`, `app_update`, Dart errors with parsed `frames`, device
-  facts from the plugin's own Android and iOS code, and warnings for events the device or the server
-  refused.
+First public release.
+
+* **Disk queue** with batches and backoff. A full queue (10 MB) drops ordinary events first and keeps
+  `session_start` and `session_end`. A batch that cannot be read stays whole, and a file that cannot be
+  deleted is never sent twice.
+* **Sessions** from the app lifecycle with recovery of a lost end, and `heartbeat`.
+* **Consent modes.** Full mode sends nothing until the user answers: before the answer the events are
+  held in memory only. `setConsent(true)` sends them under the new install id in the same session, so
+  a user who agrees is one user, not two. `setConsent(false)` drops them and stops collecting, on later
+  launches too. At most 1000 events are held, plus every session start and end. Anonymous mode uses an
+  id renewed each UTC week and is the developer's choice for the whole app, not a fallback after a
+  refusal. An opt-out stops collecting.
+* **Screens:** `screen_view` from `HintDotNavigatorObserver`, which follows the top route, so removing
+  or reordering routes under it changes nothing.
+* **`app_update`** with the previous version and build.
+* **Errors:** Dart errors with stack frames parsed on the device.
+* **Device facts** from the plugin's own Android and iOS code, with no third-party packages.
+* **Warnings** for events the device or the server refused, so a typo shows in the console.

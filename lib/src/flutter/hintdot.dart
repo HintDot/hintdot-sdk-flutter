@@ -137,7 +137,7 @@ abstract final class HintDot {
 
   /// The user's "do not count me" for the app's settings or privacy screen (see
   /// [HintDotClient.setOptOut]): `true` deletes what is queued and sends nothing, also on later
-  /// launches. `false` starts again anonymously.
+  /// launches. `false` starts again as on a first launch, with no consent answer.
   static void setOptOut(bool optedOut) => _call((c) => c.setOptOut(optedOut));
 
   /// Sends the queued events at the next tick, without waiting for the interval.
