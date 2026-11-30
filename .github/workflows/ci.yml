@@ -1,4 +1,4 @@
-# Tests and analysis on every pull request and on main. The release tags (v0.1.0-rc.1, v0.1.0) run
+# Tests and analysis on every pull request and on main and dev. The release tags (v0.1.0-rc.1, v0.1.0) run
 # them too. The example app is built for Android and, on a macOS runner, for iOS without signing.
 #
 # Flutter is pinned to the version the SDK is built and tested with locally, so a new stable release
@@ -9,7 +9,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, dev]
     tags: ['v*']
 
 permissions:
