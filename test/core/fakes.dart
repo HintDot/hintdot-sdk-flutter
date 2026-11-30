@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -21,9 +22,16 @@ final class FakeTransport implements HintDotTransport {
   String? answer;
   final List<Map<String, Object?>> bodies = [];
 
+  /// While set and not completed, every request waits for it before it is answered.
+  Completer<void>? hold;
+
   @override
   Future<HttpResult> post(String url, String body) async {
     bodies.add(jsonDecode(body) as Map<String, Object?>);
+    final gate = hold;
+    if (gate != null) {
+      await gate.future;
+    }
     return HttpResult(status, retryAfter, answer);
   }
 

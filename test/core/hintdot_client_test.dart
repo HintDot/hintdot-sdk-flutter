@@ -1,6 +1,9 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hintdot_flutter/src/core/event_queue.dart';
 import 'package:hintdot_flutter/src/core/event_rules.dart';
 import 'package:hintdot_flutter/src/core/hintdot_client.dart';
 import 'package:hintdot_flutter/src/core/hintdot_config.dart';
@@ -578,6 +581,46 @@ void main() {
     expect(transport.bodies, isEmpty);
     c.setConsent(true);
     expect(names(await sent(c)), ['session_start', 'heartbeat', 'first_launch']);
+  });
+
+  /* Scenario N14: going to the background during a request sends right after its answer. */
+  test('going to the background during a request sends right after the answer', () async {
+    final c = client()..start();
+    transport.hold = Completer<void>();
+    final first = c.tick();
+    expect(transport.bodies, hasLength(1), reason: 'the first request waits for its answer');
+
+    c.track('step');
+    await c.setActive(false);
+    expect(transport.bodies, hasLength(1), reason: 'one request at a time');
+
+    transport.hold!.complete();
+    await first;
+    expect(transport.bodies, hasLength(2), reason: 'no tick by hand, the clock did not move');
+    expect(names((transport.bodies.last['events'] as List).cast<Map<String, Object?>>()), ['step', 'heartbeat']);
+  });
+
+  /* Scenario A3: after quit no new request starts, session_end waits on disk for the next launch. */
+  test('quit during a request lets it finish and starts no other', () async {
+    final c = client()..start();
+    transport.hold = Completer<void>();
+    final first = c.tick();
+    c.track('step');
+    await c.setActive(false);
+    c.quit();
+
+    transport.hold!.complete();
+    await first;
+    await c.tick();
+    expect(transport.bodies, hasLength(1), reason: 'only the request already on the wire');
+
+    final stored = EventQueue('${c.directory}${Platform.pathSeparator}queue', clock, log, seeded())..seal();
+    final lines = <String>[];
+    for (var file = stored.oldest(); file != null; file = stored.oldest()) {
+      lines.addAll(file.lines);
+      stored.delete(file);
+    }
+    expect(names([for (final l in lines) jsonDecode(l) as Map<String, Object?>]), ['step', 'heartbeat', 'session_end']);
   });
 
   /* Scenario H2: analytics never breaks the app, even when nothing can be written. */

@@ -358,7 +358,7 @@ final class HintDotClient {
   void flush() => _dispatcher.flush();
 
   /// The app is closing: queues `session_end` (`reason: quit`) and writes the queue. The next
-  /// launch sends it. Later calls are ignored.
+  /// launch sends it: a request already on the wire finishes, no new one starts. Later calls are ignored.
   void quit() {
     if (!_started || _closed) {
       return;
@@ -370,6 +370,7 @@ final class HintDotClient {
       _endSession(quietSince != null ? 'timeout' : 'quit', quietSince ?? now);
     }
     queue.persist();
+    _dispatcher.close();
   }
 
   /// A short, stable name for [apiKey]'s folder: FNV-1a, 64 bits, as hex. One folder per key, so

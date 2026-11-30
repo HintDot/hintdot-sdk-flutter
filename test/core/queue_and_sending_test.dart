@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -525,6 +526,31 @@ void main() {
         ],
       });
       expect(q.count(), 0);
+    });
+
+    /* Scenario N14: a flush during a backoff sends when it ends, not at a longer interval. */
+    test('a flush during a backoff sends when the backoff ends', () async {
+      dispatcher = Dispatcher(q, transport, clock, log, seeded(), const DispatcherSettings(
+          url: 'http://x/api/v1/events', apiKey: 'key', sdk: 'flutter/0.1.0', debug: true,
+          interval: Duration(minutes: 10)));
+      q.append(line(1), essential: false);
+      transport.status = 503;
+      transport.retryAfter = const Duration(minutes: 2);
+      transport.hold = Completer<void>();
+      final first = dispatcher.tick();
+      /* Asked for while the request is on the wire: handling the 503 must not drop it. */
+      dispatcher.flush();
+      transport.hold!.complete();
+      await first;
+      transport.status = 200;
+
+      clock.advance(const Duration(minutes: 2) - const Duration(milliseconds: 1));
+      await dispatcher.tick();
+      expect(transport.bodies, hasLength(1), reason: 'the backoff holds');
+
+      clock.advance(const Duration(milliseconds: 1));
+      await dispatcher.tick();
+      expect(transport.bodies, hasLength(2), reason: 'at the end of the backoff');
     });
 
     test('a failure keeps the batch and backs off; 401 stops sending', () async {
