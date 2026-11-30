@@ -12,8 +12,12 @@ dependencies:
   hintdot_flutter:
     git:
       url: https://github.com/HintDot/hintdot-sdk-flutter.git
-      ref: v0.1.0
+      ref: <version>
 ```
+
+Replace `<version>` with a tag from [Releases](https://github.com/HintDot/hintdot-sdk-flutter/releases),
+such as `v0.1.0`: the newest one marked Latest, or a pre-release to try what comes next. A tag keeps
+the version fixed until you change it.
 
 ## Use
 
