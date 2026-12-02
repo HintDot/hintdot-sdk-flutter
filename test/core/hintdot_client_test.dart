@@ -191,6 +191,38 @@ void main() {
     expect(c.consent, HintDotConsent.denied);
   });
 
+  /*
+   * Scenario C11: the process dies after the new id and session count are stored and first_launch is
+   * queued, before the state that says so. The state put back is the one the SDK wrote at that point.
+   */
+  test('a first_launch repeated after a kill is in session two', () async {
+    final killed = client(mode: HintDotMode.full)..start();
+    killed.setConsent(false);
+    final file = File('${killed.directory}/state.json');
+    String? stored;
+    clock.onRead = () {
+      final state = file.readAsStringSync();
+      if ((jsonDecode(state) as Map)['install_id'] != null) {
+        stored ??= state;
+      }
+    };
+    killed.setConsent(true);
+    clock.onRead = null;
+    expect(stored, isNotNull, reason: 'the id is stored before first_launch is queued');
+    expect((jsonDecode(stored!) as Map)['first_launch_sent'], isFalse);
+    expect(names(await sent(killed)), ['session_start', 'first_launch']);
+    file.writeAsStringSync(stored!);
+    clock.advance(const Duration(minutes: 3));
+
+    final next = client(mode: HintDotMode.full)..start();
+    final events = await sent(next);
+    List<Object?> numbers(String name) =>
+        [for (final e in events.where((e) => e['name'] == name)) e['session_num']];
+    expect(events.map((e) => e['install_id']).toSet(), hasLength(1), reason: 'the same install');
+    expect(numbers('first_launch'), [1, 2]);
+    expect(numbers('session_start'), [1, 2], reason: 'one first session');
+  });
+
   /* Scenario C9. */
   test('quitting before the answer leaves nothing and the next launch waits again', () async {
     final first = client(mode: HintDotMode.full)..start();
@@ -378,6 +410,22 @@ void main() {
     final events = await sent(next);
     final end = events.firstWhere((e) => e['name'] == 'session_end');
     expect(props(end), {'duration_ms': 12000, 'engaged_ms': 12000, 'reason': 'recovered', 'cause': 'unknown'});
+  });
+
+  /* Scenario S4: the recovered end keeps its session's number, the next session gets the next one. */
+  test('a killed session keeps its number and the next launch is session two', () async {
+    final killed = client(mode: HintDotMode.full)..start();
+    killed.setConsent(true);
+    clock.advance(const Duration(hours: 2));
+    final next = client(mode: HintDotMode.full)..start();
+    final events = await sent(next);
+    final end = events.singleWhere((e) => e['name'] == 'session_end');
+    final start = events.lastWhere((e) => e['name'] == 'session_start');
+    expect(props(end)['reason'], 'recovered');
+    expect(end['session_num'], 1);
+    expect(start['session_num'], 2);
+    expect(start['session_id'], isNot(end['session_id']));
+    expect(start['install_id'], allOf(isNotNull, end['install_id']));
   });
 
   test('a new version or build is an app_update with the previous ones', () async {

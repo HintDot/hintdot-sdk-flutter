@@ -7,10 +7,20 @@ import 'package:hintdot_flutter/src/core/host.dart';
 
 /// A clock the test moves by hand.
 final class FakeClock implements HintDotClock {
-  FakeClock([DateTime? start]) : utcNow = start ?? DateTime.utc(2026, 11, 23, 12);
+  FakeClock([DateTime? start]) : _now = start ?? DateTime.utc(2026, 11, 23, 12);
+
+  DateTime _now;
+
+  /// Called at every read: a test looks at what is on disk in the middle of an SDK call.
+  void Function()? onRead;
 
   @override
-  DateTime utcNow;
+  DateTime get utcNow {
+    onRead?.call();
+    return _now;
+  }
+
+  set utcNow(DateTime value) => _now = value;
 
   void advance(Duration by) => utcNow = utcNow.add(by);
 }
