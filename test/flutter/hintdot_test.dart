@@ -141,13 +141,13 @@ void main() {
     TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     await pumpEventQueue();
     final heartbeats = transport.events.where((e) => e['name'] == 'heartbeat').toList();
-    expect(heartbeats.single['props'], {'focused': false}, reason: 'one absence, however many states it passes');
+    expect((heartbeats.single['props'] as Map)['focused'], false, reason: 'one absence, however many states it passes');
 
     TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await pumpEventQueue();
     HintDot.debugClient!.flush();
     await HintDot.debugClient!.tick();
     expect(transport.events.last['name'], 'heartbeat');
-    expect(transport.events.last['props'], {'focused': true});
+    expect((transport.events.last['props'] as Map)['focused'], true);
   });
 }

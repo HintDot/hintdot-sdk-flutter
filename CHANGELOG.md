@@ -4,6 +4,9 @@
   background fetch, no session starts. The session and `first_launch` open the first time the app comes
   to the front, so Retention counts no false return and the background is not engaged time. Events
   tracked before that are sent then.
+* **`heartbeat` carries `engaged_ms`**, the session's foreground time up to it. A user who never opens the
+  app again leaves their last session without a `session_end`. Its foreground time is then known up to
+  the last `heartbeat` that arrived. Time after it is not counted.
 
 ## 0.1.0
 

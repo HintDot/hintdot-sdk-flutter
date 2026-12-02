@@ -397,7 +397,26 @@ void main() {
     final c = client()..start();
     await c.setActive(false);
     expect(transport.events.map((e) => e['name']), contains('heartbeat'));
-    expect(props(transport.events.last), {'focused': false});
+    expect(props(transport.events.last), {'focused': false, 'engaged_ms': 0});
+  });
+
+  /* Scenario S8: a session whose end never arrives still has its foreground time. */
+  test('a heartbeat carries the foreground time so far, background left out', () async {
+    final c = client()..start();
+    clock.advance(const Duration(seconds: 20));
+    await c.setActive(false);
+    clock.advance(const Duration(minutes: 10));
+    await c.setActive(true);
+    clock.advance(const Duration(seconds: 15));
+    await sent(c);
+    clock.advance(HintDotClient.heartbeatInterval);
+    await c.tick();
+    final beats = transport.events.where((e) => e['name'] == 'heartbeat').map(props).toList();
+    expect(beats, [
+      {'focused': false, 'engaged_ms': 20000},
+      {'focused': true, 'engaged_ms': 20000},
+      {'focused': true, 'engaged_ms': 65000},
+    ]);
   });
 
   test('a session the OS killed is ended on the next launch where it was last saved', () async {
@@ -455,7 +474,7 @@ void main() {
     await sent(c);
     clock.advance(HintDotClient.heartbeatInterval);
     await c.tick();
-    expect(props(transport.events.last), {'focused': true});
+    expect(props(transport.events.last), {'focused': true, 'engaged_ms': HintDotClient.heartbeatInterval.inMilliseconds});
   });
 
   test('the data folder is per key and the constructor checks its arguments', () {

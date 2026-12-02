@@ -492,12 +492,16 @@ final class HintDotClient {
     _beforeFrontWarned = false;
   }
 
+  /*
+   * engaged_ms is the session's foreground time so far, counted up to now by the caller. A session whose
+   * session_end never arrives (the user left and never opened the app again) has its time up to the last one.
+   */
   void _heartbeat(bool focused, DateTime now) {
     final current = _tracker.current;
     if (current == null) {
       return;
     }
-    _emit('heartbeat', {'focused': focused}, now, current.id, _tracker.nextSeq());
+    _emit('heartbeat', {'focused': focused, 'engaged_ms': current.engagedMs}, now, current.id, _tracker.nextSeq());
     _dispatcher.flush();
   }
 
