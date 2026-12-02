@@ -572,6 +572,68 @@ void main() {
     expect(names(events).where((n) => n == 'session_start'), hasLength(2), reason: 'this launch and the next');
   });
 
+  /* Scenario A5. */
+  test('a launch in the background opens the session when the app first comes to the front', () async {
+    final killed = client()..start();
+    clock.advance(const Duration(seconds: 12));
+    await killed.tick();
+    clock.advance(const Duration(hours: 2));
+    transport.bodies.clear();
+
+    /* A silent push: the process runs in the background for 40 seconds. */
+    final c = client()..start(active: false);
+    c.screenView('inbox');
+    c.track('synced');
+    c.reportError('StateError', 'Bad state', '');
+    clock.advance(const Duration(seconds: 40));
+    await c.tick();
+    expect(c.queue.count(), 0, reason: 'nothing queued in the background');
+    expect(transport.bodies, isEmpty, reason: 'nothing sent in the background');
+
+    await c.setActive(true);
+    clock.advance(const Duration(seconds: 10));
+    c.quit();
+    final events = (await sent(client()..start())).where((e) => e['name'] != 'heartbeat').toList();
+    expect(names(events).take(6), ['session_end', 'session_start', 'screen_view', 'synced', 'error', 'session_end']);
+    expect(props(events[0]), containsPair('reason', 'recovered'), reason: 'the last run, ended at the front');
+    expect(events[2]['screen_name'], 'inbox');
+    expect(props(events[5]), {'duration_ms': 10000, 'engaged_ms': 10000, 'reason': 'quit'},
+        reason: 'the time in the background is in neither');
+  });
+
+  /* Scenario A5. */
+  test('a launch that never comes to the front sends nothing, not even what it tracked', () async {
+    final c = client()..start(active: false);
+    c.track('synced');
+    clock.advance(const Duration(seconds: 30));
+    c.quit();
+    final events = await sent(client()..start());
+    expect(names(events), ['session_start']);
+  });
+
+  /* Scenario A6. */
+  test('a yes given in the background opens the session and first_launch at the front', () async {
+    final c = client(mode: HintDotMode.full)..start(active: false);
+    c.setConsent(true);
+    expect(c.consent, HintDotConsent.granted);
+    expect(c.queue.count(), 0);
+    await c.setActive(true);
+    final events = await sent(c);
+    expect(names(events), ['session_start', 'first_launch']);
+    expect(events.map((e) => e['session_num']), everyElement(1));
+  });
+
+  /* Scenario A6. */
+  test('opting back in while in the background opens the session at the front', () async {
+    final c = client()..start();
+    c.setOptOut(true);
+    await c.setActive(false);
+    c.setOptOut(false);
+    expect(c.queue.count(), 0, reason: 'still in the background');
+    await c.setActive(true);
+    expect(names(await sent(c)), ['session_start']);
+  });
+
   test('more than fifty distinct errors in a session are capped', () async {
     final c = client()..start();
     for (var i = 0; i < 60; i++) {

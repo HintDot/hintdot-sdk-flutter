@@ -21,6 +21,8 @@ void main() {
     temp = TempDir();
     transport = FakeTransport();
     log = MemoryLog();
+    /* An ordinary launch: the app is in the front when init runs. */
+    TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     flutterBefore = FlutterError.onError;
     platformBefore = PlatformDispatcher.instance.onError;
     messenger.setMockMethodCallHandler(DeviceFacts.channel, (call) async {
@@ -116,6 +118,19 @@ void main() {
     await init();
     HintDot.reportError(ArgumentError('no coupon'), StackTrace.fromString('#0      Shop.apply (package:my_app/shop.dart:3:1)'));
     expect(queuedNames(), contains('error'));
+  });
+
+  /* Scenario A5. */
+  test('a launch in the background opens the session only when the app is resumed', () async {
+    /* A silent push on iOS: main() runs with the app inactive and in the background. */
+    TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await init();
+    HintDot.track('synced');
+    expect(queuedNames(), isEmpty);
+
+    TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await pumpEventQueue();
+    expect(queuedNames(), ['session_start', 'synced']);
   });
 
   test('the background sends at once; coming back says so', () async {

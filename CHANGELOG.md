@@ -1,3 +1,10 @@
+## Unreleased
+
+* **A launch in the background is not a visit.** When iOS starts the app for a silent push or a
+  background fetch, no session starts. The session and `first_launch` open the first time the app comes
+  to the front, so Retention counts no false return and the background is not engaged time. Events
+  tracked before that are sent then.
+
 ## 0.1.0
 
 First public release.
