@@ -53,6 +53,10 @@ final class Dispatcher {
   DateTime _nextLook = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
   DateTime _backoffUntil = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
 
+  /* Kept across a request in flight and a backoff, so the answer's interval cannot drop it. */
+  bool _flushRequested = false;
+  bool _closed = false;
+
   /// True once the server answered 401: nothing is sent until the next launch. The queue is kept.
   bool get stopped => _stopped;
 
@@ -61,13 +65,15 @@ final class Dispatcher {
 
   /// Starts an attempt when one is due: the interval has passed or [flush] was called, no backoff
   /// runs, no request is in flight. Seals the batch being filled first, so the newest events go
-  /// too. Completes when the attempt's answer is applied. Never throws.
+  /// too. Completes when the attempt's answer is applied and, when [flush] was called meanwhile, the
+  /// attempt that follows it at once. Never throws.
   Future<void> tick() async {
     final now = _clock.utcNow;
-    if (_inFlight || _stopped || now.isBefore(_backoffUntil) || now.isBefore(_nextLook)) {
+    if (_closed || _inFlight || _stopped || now.isBefore(_backoffUntil) || (now.isBefore(_nextLook) && !_flushRequested)) {
       return;
     }
     _nextLook = now.add(_settings.interval);
+    _flushRequested = false;
     _queue.seal();
     final file = _queue.oldest();
     if (file == null) {
@@ -83,17 +89,29 @@ final class Dispatcher {
     }
     _inFlight = false;
     _onAnswer(file, result);
+    /* Asked for during the request: an app going to the background may be suspended before the timer's next tick. */
+    if (_flushRequested) {
+      await tick();
+    }
   }
 
-  /// Makes the next [tick] send without waiting for the interval. A running backoff is kept.
+  /// Makes the next [tick] that may send do so without waiting for the interval: at once, right after
+  /// the answer to a request in flight, or at the end of a running backoff (the server asked for the pause).
   void flush() {
-    _nextLook = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    _flushRequested = true;
   }
 
-  /// Forgets the backoff: the queue was cleared.
+  /// Starts no request from now on: the app is closing and the queue waits for the next launch. A
+  /// request already on the wire finishes and its answer is applied.
+  void close() {
+    _closed = true;
+  }
+
+  /// Forgets the backoff and a pending [flush]: the queue was cleared.
   void reset() {
     _failures = 0;
     _backoffUntil = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    _flushRequested = false;
   }
 
   /// The events the server stored the batch without, named in its answer as

@@ -46,6 +46,10 @@ abstract final class HintDot {
   /// hooks uncaught errors ([FlutterError.onError], [PlatformDispatcher.onError], chained to the
   /// handlers already set) and the app's lifecycle, then replays the calls made before.
   ///
+  /// An app launched in the background (a silent push, a background fetch) starts no session: the
+  /// recovery, the session and `first_launch` wait until it is first resumed, and events tracked
+  /// before are held in memory until then.
+  ///
   /// A debug or profile build, or one running on an emulator, is sent as `debug`: the server hides
   /// it in reports. [appVersion] and [appBuild] override what the native part reports. A second
   /// call is ignored with a warning. Throws [ArgumentError] when [apiKey] or [endpoint] is empty.
@@ -108,7 +112,8 @@ abstract final class HintDot {
         deviceProps: facts.sessionProps,
       ),
     );
-    client.start();
+    /* Read and observed in one synchronous step, so no lifecycle change falls between the two. */
+    client.start(active: WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed);
     _client = client;
     _hookErrors(client);
     _lifecycle = _Lifecycle(client);

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -6,10 +7,20 @@ import 'package:hintdot_flutter/src/core/host.dart';
 
 /// A clock the test moves by hand.
 final class FakeClock implements HintDotClock {
-  FakeClock([DateTime? start]) : utcNow = start ?? DateTime.utc(2026, 11, 23, 12);
+  FakeClock([DateTime? start]) : _now = start ?? DateTime.utc(2026, 11, 23, 12);
+
+  DateTime _now;
+
+  /// Called at every read: a test looks at what is on disk in the middle of an SDK call.
+  void Function()? onRead;
 
   @override
-  DateTime utcNow;
+  DateTime get utcNow {
+    onRead?.call();
+    return _now;
+  }
+
+  set utcNow(DateTime value) => _now = value;
 
   void advance(Duration by) => utcNow = utcNow.add(by);
 }
@@ -21,9 +32,16 @@ final class FakeTransport implements HintDotTransport {
   String? answer;
   final List<Map<String, Object?>> bodies = [];
 
+  /// While set and not completed, every request waits for it before it is answered.
+  Completer<void>? hold;
+
   @override
   Future<HttpResult> post(String url, String body) async {
     bodies.add(jsonDecode(body) as Map<String, Object?>);
+    final gate = hold;
+    if (gate != null) {
+      await gate.future;
+    }
     return HttpResult(status, retryAfter, answer);
   }
 

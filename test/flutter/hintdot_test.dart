@@ -21,6 +21,8 @@ void main() {
     temp = TempDir();
     transport = FakeTransport();
     log = MemoryLog();
+    /* An ordinary launch: the app is in the front when init runs. */
+    TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     flutterBefore = FlutterError.onError;
     platformBefore = PlatformDispatcher.instance.onError;
     messenger.setMockMethodCallHandler(DeviceFacts.channel, (call) async {
@@ -118,6 +120,19 @@ void main() {
     expect(queuedNames(), contains('error'));
   });
 
+  /* Scenario A5. */
+  test('a launch in the background opens the session only when the app is resumed', () async {
+    /* A silent push on iOS: main() runs with the app inactive and in the background. */
+    TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await init();
+    HintDot.track('synced');
+    expect(queuedNames(), isEmpty);
+
+    TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await pumpEventQueue();
+    expect(queuedNames(), ['session_start', 'synced']);
+  });
+
   test('the background sends at once; coming back says so', () async {
     await init();
     TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
@@ -126,13 +141,13 @@ void main() {
     TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     await pumpEventQueue();
     final heartbeats = transport.events.where((e) => e['name'] == 'heartbeat').toList();
-    expect(heartbeats.single['props'], {'focused': false}, reason: 'one absence, however many states it passes');
+    expect((heartbeats.single['props'] as Map)['focused'], false, reason: 'one absence, however many states it passes');
 
     TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await pumpEventQueue();
     HintDot.debugClient!.flush();
     await HintDot.debugClient!.tick();
     expect(transport.events.last['name'], 'heartbeat');
-    expect(transport.events.last['props'], {'focused': true});
+    expect((transport.events.last['props'] as Map)['focused'], true);
   });
 }

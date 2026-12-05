@@ -1,6 +1,20 @@
-## 0.1.0
+## 0.1.0-rc.2
 
-First public release.
+Changes since rc.1:
+
+* **A launch in the background is not a visit.** When iOS starts the app for a silent push or a
+  background fetch, no session starts. The session and `first_launch` open the first time the app comes
+  to the front, so Retention counts no false return and the background is not engaged time. Events
+  tracked before that are sent then.
+* **`heartbeat` carries `engaged_ms`**, the session's foreground time up to it. A user who never opens the
+  app again leaves their last session without a `session_end`. Its foreground time is then known up to
+  the last `heartbeat` that arrived. Time after it is not counted.
+* **`flush()` is never lost:** a flush asked while a request is in flight is kept and sends right after
+  the answer. Nothing is sent after the app quits.
+
+## 0.1.0-rc.1
+
+First release candidate.
 
 * **Disk queue** with batches and backoff. A full queue (10 MB) drops ordinary events first and keeps
   `session_start` and `session_end`. A batch that cannot be read stays whole, and a file that cannot be

@@ -1,6 +1,9 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hintdot_flutter/src/core/event_queue.dart';
 import 'package:hintdot_flutter/src/core/event_rules.dart';
 import 'package:hintdot_flutter/src/core/hintdot_client.dart';
 import 'package:hintdot_flutter/src/core/hintdot_config.dart';
@@ -188,6 +191,38 @@ void main() {
     expect(c.consent, HintDotConsent.denied);
   });
 
+  /*
+   * Scenario C11: the process dies after the new id and session count are stored and first_launch is
+   * queued, before the state that says so. The state put back is the one the SDK wrote at that point.
+   */
+  test('a first_launch repeated after a kill is in session two', () async {
+    final killed = client(mode: HintDotMode.full)..start();
+    killed.setConsent(false);
+    final file = File('${killed.directory}/state.json');
+    String? stored;
+    clock.onRead = () {
+      final state = file.readAsStringSync();
+      if ((jsonDecode(state) as Map)['install_id'] != null) {
+        stored ??= state;
+      }
+    };
+    killed.setConsent(true);
+    clock.onRead = null;
+    expect(stored, isNotNull, reason: 'the id is stored before first_launch is queued');
+    expect((jsonDecode(stored!) as Map)['first_launch_sent'], isFalse);
+    expect(names(await sent(killed)), ['session_start', 'first_launch']);
+    file.writeAsStringSync(stored!);
+    clock.advance(const Duration(minutes: 3));
+
+    final next = client(mode: HintDotMode.full)..start();
+    final events = await sent(next);
+    List<Object?> numbers(String name) =>
+        [for (final e in events.where((e) => e['name'] == name)) e['session_num']];
+    expect(events.map((e) => e['install_id']).toSet(), hasLength(1), reason: 'the same install');
+    expect(numbers('first_launch'), [1, 2]);
+    expect(numbers('session_start'), [1, 2], reason: 'one first session');
+  });
+
   /* Scenario C9. */
   test('quitting before the answer leaves nothing and the next launch waits again', () async {
     final first = client(mode: HintDotMode.full)..start();
@@ -362,7 +397,26 @@ void main() {
     final c = client()..start();
     await c.setActive(false);
     expect(transport.events.map((e) => e['name']), contains('heartbeat'));
-    expect(props(transport.events.last), {'focused': false});
+    expect(props(transport.events.last), {'focused': false, 'engaged_ms': 0});
+  });
+
+  /* Scenario S8: a session whose end never arrives still has its foreground time. */
+  test('a heartbeat carries the foreground time so far, background left out', () async {
+    final c = client()..start();
+    clock.advance(const Duration(seconds: 20));
+    await c.setActive(false);
+    clock.advance(const Duration(minutes: 10));
+    await c.setActive(true);
+    clock.advance(const Duration(seconds: 15));
+    await sent(c);
+    clock.advance(HintDotClient.heartbeatInterval);
+    await c.tick();
+    final beats = transport.events.where((e) => e['name'] == 'heartbeat').map(props).toList();
+    expect(beats, [
+      {'focused': false, 'engaged_ms': 20000},
+      {'focused': true, 'engaged_ms': 20000},
+      {'focused': true, 'engaged_ms': 65000},
+    ]);
   });
 
   test('a session the OS killed is ended on the next launch where it was last saved', () async {
@@ -375,6 +429,22 @@ void main() {
     final events = await sent(next);
     final end = events.firstWhere((e) => e['name'] == 'session_end');
     expect(props(end), {'duration_ms': 12000, 'engaged_ms': 12000, 'reason': 'recovered', 'cause': 'unknown'});
+  });
+
+  /* Scenario S4: the recovered end keeps its session's number, the next session gets the next one. */
+  test('a killed session keeps its number and the next launch is session two', () async {
+    final killed = client(mode: HintDotMode.full)..start();
+    killed.setConsent(true);
+    clock.advance(const Duration(hours: 2));
+    final next = client(mode: HintDotMode.full)..start();
+    final events = await sent(next);
+    final end = events.singleWhere((e) => e['name'] == 'session_end');
+    final start = events.lastWhere((e) => e['name'] == 'session_start');
+    expect(props(end)['reason'], 'recovered');
+    expect(end['session_num'], 1);
+    expect(start['session_num'], 2);
+    expect(start['session_id'], isNot(end['session_id']));
+    expect(start['install_id'], allOf(isNotNull, end['install_id']));
   });
 
   test('a new version or build is an app_update with the previous ones', () async {
@@ -404,7 +474,7 @@ void main() {
     await sent(c);
     clock.advance(HintDotClient.heartbeatInterval);
     await c.tick();
-    expect(props(transport.events.last), {'focused': true});
+    expect(props(transport.events.last), {'focused': true, 'engaged_ms': HintDotClient.heartbeatInterval.inMilliseconds});
   });
 
   test('the data folder is per key and the constructor checks its arguments', () {
@@ -521,6 +591,68 @@ void main() {
     expect(names(events).where((n) => n == 'session_start'), hasLength(2), reason: 'this launch and the next');
   });
 
+  /* Scenario A5. */
+  test('a launch in the background opens the session when the app first comes to the front', () async {
+    final killed = client()..start();
+    clock.advance(const Duration(seconds: 12));
+    await killed.tick();
+    clock.advance(const Duration(hours: 2));
+    transport.bodies.clear();
+
+    /* A silent push: the process runs in the background for 40 seconds. */
+    final c = client()..start(active: false);
+    c.screenView('inbox');
+    c.track('synced');
+    c.reportError('StateError', 'Bad state', '');
+    clock.advance(const Duration(seconds: 40));
+    await c.tick();
+    expect(c.queue.count(), 0, reason: 'nothing queued in the background');
+    expect(transport.bodies, isEmpty, reason: 'nothing sent in the background');
+
+    await c.setActive(true);
+    clock.advance(const Duration(seconds: 10));
+    c.quit();
+    final events = (await sent(client()..start())).where((e) => e['name'] != 'heartbeat').toList();
+    expect(names(events).take(6), ['session_end', 'session_start', 'screen_view', 'synced', 'error', 'session_end']);
+    expect(props(events[0]), containsPair('reason', 'recovered'), reason: 'the last run, ended at the front');
+    expect(events[2]['screen_name'], 'inbox');
+    expect(props(events[5]), {'duration_ms': 10000, 'engaged_ms': 10000, 'reason': 'quit'},
+        reason: 'the time in the background is in neither');
+  });
+
+  /* Scenario A5. */
+  test('a launch that never comes to the front sends nothing, not even what it tracked', () async {
+    final c = client()..start(active: false);
+    c.track('synced');
+    clock.advance(const Duration(seconds: 30));
+    c.quit();
+    final events = await sent(client()..start());
+    expect(names(events), ['session_start']);
+  });
+
+  /* Scenario A6. */
+  test('a yes given in the background opens the session and first_launch at the front', () async {
+    final c = client(mode: HintDotMode.full)..start(active: false);
+    c.setConsent(true);
+    expect(c.consent, HintDotConsent.granted);
+    expect(c.queue.count(), 0);
+    await c.setActive(true);
+    final events = await sent(c);
+    expect(names(events), ['session_start', 'first_launch']);
+    expect(events.map((e) => e['session_num']), everyElement(1));
+  });
+
+  /* Scenario A6. */
+  test('opting back in while in the background opens the session at the front', () async {
+    final c = client()..start();
+    c.setOptOut(true);
+    await c.setActive(false);
+    c.setOptOut(false);
+    expect(c.queue.count(), 0, reason: 'still in the background');
+    await c.setActive(true);
+    expect(names(await sent(c)), ['session_start']);
+  });
+
   test('more than fifty distinct errors in a session are capped', () async {
     final c = client()..start();
     for (var i = 0; i < 60; i++) {
@@ -578,6 +710,46 @@ void main() {
     expect(transport.bodies, isEmpty);
     c.setConsent(true);
     expect(names(await sent(c)), ['session_start', 'heartbeat', 'first_launch']);
+  });
+
+  /* Scenario N14: going to the background during a request sends right after its answer. */
+  test('going to the background during a request sends right after the answer', () async {
+    final c = client()..start();
+    transport.hold = Completer<void>();
+    final first = c.tick();
+    expect(transport.bodies, hasLength(1), reason: 'the first request waits for its answer');
+
+    c.track('step');
+    await c.setActive(false);
+    expect(transport.bodies, hasLength(1), reason: 'one request at a time');
+
+    transport.hold!.complete();
+    await first;
+    expect(transport.bodies, hasLength(2), reason: 'no tick by hand, the clock did not move');
+    expect(names((transport.bodies.last['events'] as List).cast<Map<String, Object?>>()), ['step', 'heartbeat']);
+  });
+
+  /* Scenario A3: after quit no new request starts, session_end waits on disk for the next launch. */
+  test('quit during a request lets it finish and starts no other', () async {
+    final c = client()..start();
+    transport.hold = Completer<void>();
+    final first = c.tick();
+    c.track('step');
+    await c.setActive(false);
+    c.quit();
+
+    transport.hold!.complete();
+    await first;
+    await c.tick();
+    expect(transport.bodies, hasLength(1), reason: 'only the request already on the wire');
+
+    final stored = EventQueue('${c.directory}${Platform.pathSeparator}queue', clock, log, seeded())..seal();
+    final lines = <String>[];
+    for (var file = stored.oldest(); file != null; file = stored.oldest()) {
+      lines.addAll(file.lines);
+      stored.delete(file);
+    }
+    expect(names([for (final l in lines) jsonDecode(l) as Map<String, Object?>]), ['step', 'heartbeat', 'session_end']);
   });
 
   /* Scenario H2: analytics never breaks the app, even when nothing can be written. */

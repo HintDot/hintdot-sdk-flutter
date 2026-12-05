@@ -20,6 +20,9 @@ import 'uuid_v7.dart';
 /// Call [start] once, then [tick] about every second, and [setActive] as the app goes to the
 /// background and back. Calls before [start] or after [quit] are ignored.
 ///
+/// A launch in the background (a silent push, a background fetch) opens no session: the first one
+/// opens when the app first comes to the front, so work the user never saw is not a visit.
+///
 /// Full mode waits for the user's answer: until [setConsent] the events are held in memory only,
 /// nothing is written to disk or sent. `true` sends what was held under a new install id and collects
 /// from then on. `false` drops what was held, or the id and its queue after an earlier `true`, and
@@ -91,6 +94,9 @@ final class HintDotClient {
   final ErrorFilter _errors = ErrorFilter();
   final List<HintDotEvent> _held = [];
   bool _heldFullWarned = false;
+  final List<void Function()> _beforeFront = [];
+  bool _beforeFrontWarned = false;
+  bool _waitingForFront = false;
   late final StateStore _store;
   late final Dispatcher _dispatcher;
   late final StackParser _parser;
@@ -120,13 +126,18 @@ final class HintDotClient {
 
   /// Loads the stored state and, unless the user opted out, ends a session the previous run left
   /// open (`reason: recovered`, `cause: unknown`: the OS kills a backgrounded app without a word)
-  /// and starts a new one. Idempotent.
-  void start() {
+  /// and starts a new one, with `first_launch` on an install's first. [active] is whether the app is
+  /// in the front now: when it is not, all of that waits for the first [setActive] with `true`.
+  /// Idempotent.
+  void start({bool active = true}) {
     if (_started) {
       return;
     }
     _started = true;
     _state = _store.load();
+    if (!active) {
+      _tracker.setActive(false, _host.clock.utcNow);
+    }
     if (!_collecting) {
       queue.clear();
       return;
@@ -135,7 +146,8 @@ final class HintDotClient {
   }
 
   /// Queues a custom event. Dropped with a warning when it breaks the server's rules, silently while
-  /// the user has opted out. [props] is copied.
+  /// the user has opted out. [props] is copied. Before the app first comes to the front the event is
+  /// held in memory and queued, timed then, when it does: lost if it never does.
   void track(String name, [Map<String, Object?>? props]) {
     if (!_open || !_collecting) {
       return;
@@ -145,7 +157,12 @@ final class HintDotClient {
       _log.warn(check.problem!);
       return;
     }
-    _trackLocked(name, check.props!, _host.clock.utcNow);
+    final checked = check.props!;
+    if (_waitingForFront) {
+      _holdUntilFront(() => _trackLocked(name, checked, _host.clock.utcNow));
+      return;
+    }
+    _trackLocked(name, checked, _host.clock.utcNow);
   }
 
   /// The user opened the screen [name]. Sends `screen_view` only when the name differs from the
@@ -170,7 +187,7 @@ final class HintDotClient {
         return;
       }
     }
-    if (!_collecting) {
+    if (!_collecting || _waitingForFront) {
       _screen = screen;
       return;
     }
@@ -191,9 +208,14 @@ final class HintDotClient {
   /// ([StackParser]), once per type and first in-app frame per session ([ErrorFilter]), at most
   /// [ErrorFilter.maxPerSession] distinct ones. The type and message are cut to
   /// [EventRules.maxValueLength], the stack to [EventRules.maxStackLength]. Ignored when
-  /// [HintDotConfig.reportErrors] is off.
+  /// [HintDotConfig.reportErrors] is off. Before the app first comes to the front it is held as
+  /// [track] holds an event.
   void reportError(String type, String message, String stack) {
     if (!_config.reportErrors || !_open || !_collecting) {
+      return;
+    }
+    if (_waitingForFront) {
+      _holdUntilFront(() => reportError(type, message, stack));
       return;
     }
     final now = _host.clock.utcNow;
@@ -230,6 +252,7 @@ final class HintDotClient {
       /* Refused or withdrawn: nothing held or queued leaves the device, and nothing more is collected. */
       _tracker.end();
       _dropHeld();
+      _dropBeforeFront();
       queue.clear();
       _dispatcher.reset();
       _state = SdkState()
@@ -247,6 +270,11 @@ final class HintDotClient {
       ..anonWeek = null
       ..firstLaunchSent = false
       ..sessionCount = 0;
+    if (_waitingForFront) {
+      /* Still in the background: the session and first_launch open with the app. */
+      _save();
+      return;
+    }
     if (!waited) {
       /* Collecting stopped at the "no": this is a new install from now on. */
       _begin(now);
@@ -287,6 +315,7 @@ final class HintDotClient {
     if (optedOut) {
       _tracker.end();
       _dropHeld();
+      _dropBeforeFront();
       queue.clear();
       _dispatcher.reset();
       _state = SdkState()
@@ -305,16 +334,28 @@ final class HintDotClient {
   /// The app went to the background (`false`) or came back (`true`). Going away queues a
   /// `heartbeat` with `focused: false`, saves the session and the queue and sends at once, because
   /// the OS may kill a backgrounded app without a word. Coming back after 30 minutes ends the old
-  /// session and starts a new one. Completes when that send is answered.
+  /// session and starts a new one. The first `true` after a launch in the background opens the
+  /// launch's first session. Completes when that send is answered.
   Future<void> setActive(bool active) async {
-    if (!_open || !_collecting) {
+    if (!_open) {
       return;
     }
     final now = _host.clock.utcNow;
+    if (!_collecting) {
+      /* No session to time: only where the app is, for the session a later yes or opt-in opens. */
+      _tracker.setActive(active, now);
+      return;
+    }
     final wasActive = _tracker.active;
     final quietSince = _tracker.setActive(active, now);
     if (quietSince != null) {
       _endSession('timeout', quietSince);
+    }
+    if (_waitingForFront) {
+      if (active) {
+        _begin(now);
+      }
+      return;
     }
     if (active && _tracker.current == null) {
       _startSession(now);
@@ -358,7 +399,7 @@ final class HintDotClient {
   void flush() => _dispatcher.flush();
 
   /// The app is closing: queues `session_end` (`reason: quit`) and writes the queue. The next
-  /// launch sends it. Later calls are ignored.
+  /// launch sends it: a request already on the wire finishes, no new one starts. Later calls are ignored.
   void quit() {
     if (!_started || _closed) {
       return;
@@ -370,6 +411,7 @@ final class HintDotClient {
       _endSession(quietSince != null ? 'timeout' : 'quit', quietSince ?? now);
     }
     queue.persist();
+    _dispatcher.close();
   }
 
   /// A short, stable name for [apiKey]'s folder: FNV-1a, 64 bits, as hex. One folder per key, so
@@ -398,7 +440,13 @@ final class HintDotClient {
 
   bool get _open => _started && !_closed;
 
+  /* The launch's start, deferred while the app is in the background (see the class doc). */
   void _begin(DateTime now) {
+    if (!_tracker.active) {
+      _waitingForFront = true;
+      return;
+    }
+    _waitingForFront = false;
     final left = _state.session;
     if (left != null) {
       /* Killed in the background or crashed: the session ends where it was last saved. */
@@ -419,15 +467,41 @@ final class HintDotClient {
     _state.version = _config.appVersion;
     _state.build = _config.appBuild;
     _save();
+    final held = List.of(_beforeFront);
+    _dropBeforeFront();
+    for (final call in held) {
+      call();
+    }
     _dispatcher.flush();
   }
 
+  /* A call made in the background before the first session: it runs when the app comes to the front. */
+  void _holdUntilFront(void Function() call) {
+    if (_beforeFront.length >= maxHeld) {
+      if (!_beforeFrontWarned) {
+        _log.warn('The app is in the background and $maxHeld events wait for it to open: later ones are dropped.');
+        _beforeFrontWarned = true;
+      }
+      return;
+    }
+    _beforeFront.add(call);
+  }
+
+  void _dropBeforeFront() {
+    _beforeFront.clear();
+    _beforeFrontWarned = false;
+  }
+
+  /*
+   * engaged_ms is the session's foreground time so far, counted up to now by the caller. A session whose
+   * session_end never arrives (the user left and never opened the app again) has its time up to the last one.
+   */
   void _heartbeat(bool focused, DateTime now) {
     final current = _tracker.current;
     if (current == null) {
       return;
     }
-    _emit('heartbeat', {'focused': focused}, now, current.id, _tracker.nextSeq());
+    _emit('heartbeat', {'focused': focused, 'engaged_ms': current.engagedMs}, now, current.id, _tracker.nextSeq());
     _dispatcher.flush();
   }
 
