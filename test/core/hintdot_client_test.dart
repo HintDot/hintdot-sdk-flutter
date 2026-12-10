@@ -591,6 +591,19 @@ void main() {
     expect(names(events).where((n) => n == 'session_start'), hasLength(2), reason: 'this launch and the next');
   });
 
+  /* Scenario S9: ticks a fraction of a millisecond apart from whole ones. */
+  test('engaged time keeps the fractions of a millisecond between ticks', () async {
+    final c = client()..start();
+    for (var i = 0; i < 60; i++) {
+      clock.advance(const Duration(microseconds: 16667));
+      await c.tick();
+    }
+    c.quit();
+    final events = await sent(client()..start());
+    final end = events.firstWhere((e) => e['name'] == 'session_end');
+    expect(props(end), {'duration_ms': 1000, 'engaged_ms': 1000, 'reason': 'quit'});
+  });
+
   /* Scenario A5. */
   test('a launch in the background opens the session when the app first comes to the front', () async {
     final killed = client()..start();

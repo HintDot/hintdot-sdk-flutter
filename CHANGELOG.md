@@ -1,3 +1,8 @@
+## Unreleased
+
+* **Engaged time keeps the fractions of a millisecond** between the one-second ticks. Before, up to
+  1 ms a second was dropped.
+
 ## 0.1.0-rc.2
 
 Changes since rc.1:
