@@ -42,6 +42,9 @@ final class SessionTracker {
 
   bool _active = true;
   DateTime _mark = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+
+  /* Engaged microseconds short of a whole millisecond, carried to the next call. */
+  int _engagedRemainder = 0;
   DateTime? _inactiveSince;
   SessionSnapshot? _current;
 
@@ -58,6 +61,7 @@ final class SessionTracker {
   void begin(String id, DateTime now) {
     _current = SessionSnapshot(id: id, startedAt: now, lastActivity: now);
     _mark = now;
+    _engagedRemainder = 0;
     _inactiveSince = _active ? null : now;
   }
 
@@ -87,7 +91,9 @@ final class SessionTracker {
         return _inactiveSince;
       }
       if (gap > Duration.zero) {
-        current.engagedMs += gap.inMilliseconds;
+        final micros = _engagedRemainder + gap.inMicroseconds;
+        current.engagedMs += micros ~/ Duration.microsecondsPerMillisecond;
+        _engagedRemainder = micros % Duration.microsecondsPerMillisecond;
       }
       current.lastActivity = now;
     }
