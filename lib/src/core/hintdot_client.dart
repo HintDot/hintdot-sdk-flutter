@@ -56,7 +56,6 @@ final class HintDotClient {
         url: '$endpoint$ingestPath',
         apiKey: _config.apiKey,
         sdk: _config.sdk,
-        debug: _config.debug,
         interval: _config.debug ? debugSendInterval : sendInterval,
       ),
     );

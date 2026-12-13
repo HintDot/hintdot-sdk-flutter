@@ -1,3 +1,8 @@
+## Unreleased
+
+* **No `debug` field in a batch:** the server keeps builds apart by key, one app per build kind, and never read
+  it. Debug and profile builds still send every 2 seconds.
+
 ## 0.1.0-rc.3
 
 Changes since rc.2:

@@ -79,7 +79,7 @@ void main() {
     expect(sent['platform'], isNotEmpty);
     expect(sent['engine'], 'flutter');
     expect(sent['screen_name'], 'home');
-    expect(transport.bodies.last['debug'], isTrue, reason: 'a test run is not a release build');
+    expect(transport.bodies.last.containsKey('debug'), isFalse, reason: 'builds are kept apart by key, not by a flag');
   });
 
   test('a second init is ignored with a warning', () async {

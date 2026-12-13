@@ -509,7 +509,7 @@ void main() {
       transport = FakeTransport();
       q = queue();
       dispatcher = Dispatcher(q, transport, clock, log, seeded(), const DispatcherSettings(
-          url: 'http://x/api/v1/events', apiKey: 'key', sdk: 'flutter/0.1.0', debug: true,
+          url: 'http://x/api/v1/events', apiKey: 'key', sdk: 'flutter/0.1.0',
           interval: Duration(seconds: 30)));
     });
 
@@ -520,7 +520,6 @@ void main() {
         'api_key': 'key',
         'sent_at': '2026-11-23T12:00:00.000Z',
         'sdk': 'flutter/0.1.0',
-        'debug': true,
         'events': [
           {'name': 'e1'}
         ],
@@ -531,7 +530,7 @@ void main() {
     /* Scenario N14: a flush during a backoff sends when it ends, not at a longer interval. */
     test('a flush during a backoff sends when the backoff ends', () async {
       dispatcher = Dispatcher(q, transport, clock, log, seeded(), const DispatcherSettings(
-          url: 'http://x/api/v1/events', apiKey: 'key', sdk: 'flutter/0.1.0', debug: true,
+          url: 'http://x/api/v1/events', apiKey: 'key', sdk: 'flutter/0.1.0',
           interval: Duration(minutes: 10)));
       q.append(line(1), essential: false);
       transport.status = 503;

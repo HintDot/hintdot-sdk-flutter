@@ -57,7 +57,8 @@ final class HintDotConfig {
   /// The framework's version, sent on every event. Empty when unknown.
   final String engineVersion;
 
-  /// True for debug and profile builds and emulators: hidden in reports, sent every 2 seconds.
+  /// True for debug and profile builds and emulators: queued events are sent every 2 seconds.
+  /// Stays on the device.
   final bool debug;
 
   /// Whether uncaught errors become `error` events.

@@ -13,7 +13,6 @@ final class DispatcherSettings {
     required this.url,
     required this.apiKey,
     required this.sdk,
-    required this.debug,
     required this.interval,
   });
 
@@ -25,9 +24,6 @@ final class DispatcherSettings {
 
   /// The SDK and its version, `flutter/0.1.0`: marks the batch as an SDK's.
   final String sdk;
-
-  /// True for debug and profile builds and emulators: the server hides them in reports.
-  final bool debug;
 
   /// How often to look for queued batches while nothing else asks for a send.
   final Duration interval;
@@ -197,8 +193,6 @@ final class Dispatcher {
       ..write(jsonEncode(HintDotEvent.iso(now)))
       ..write(',"sdk":')
       ..write(jsonEncode(_settings.sdk))
-      ..write(',"debug":')
-      ..write(_settings.debug ? 'true' : 'false')
       ..write(',"events":[')
       ..writeAll(file.lines, ',')
       ..write(']}');

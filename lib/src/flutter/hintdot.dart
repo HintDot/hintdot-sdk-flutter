@@ -50,8 +50,8 @@ abstract final class HintDot {
   /// recovery, the session and `first_launch` wait until it is first resumed, and events tracked
   /// before are held in memory until then.
   ///
-  /// A debug or profile build, or one running on an emulator, is sent as `debug`: the server hides
-  /// it in reports. [appVersion] and [appBuild] override what the native part reports. A second
+  /// A debug or profile build, or one running on an emulator, sends its events every 2 seconds.
+  /// [appVersion] and [appBuild] override what the native part reports. A second
   /// call is ignored with a warning. Throws [ArgumentError] when [apiKey] or [endpoint] is empty.
   static Future<void> init({
     required String apiKey,
