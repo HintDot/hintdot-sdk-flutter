@@ -1,5 +1,8 @@
 ## Unreleased
 
+* **Nothing before the user answers:** full mode no longer keeps events in memory until the consent answer. They
+  are dropped, and a "yes" starts the install's first session at that moment, with `session_start` and
+  `first_launch`.
 * **No `debug` field in a batch:** the server keeps builds apart by key, one app per build kind, and never read
   it. Debug and profile builds still send every 2 seconds.
 

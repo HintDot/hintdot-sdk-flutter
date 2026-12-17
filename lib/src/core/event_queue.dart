@@ -246,7 +246,7 @@ final class EventQueue {
 
   /*
    * The time a new batch is named by: a millisecond after the newest waiting batch at the earliest. Two UUIDs of
-   * one millisecond sort at random, and a release of held events seals many batches in one, so the folder would no
+   * one millisecond sort at random, and a burst of events can seal many batches in one, so the folder would no
    * longer sort by age: the size cap would drop a random batch and the sending would mix the order.
    */
   DateTime _sealTime(List<_Sealed> sealed) {
