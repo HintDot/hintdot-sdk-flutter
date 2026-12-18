@@ -20,7 +20,7 @@ void main() {
     bodies.clear();
     contentTypes.clear();
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    url = 'http://${server.address.host}:${server.port}/api/v1/events';
+    url = 'http://${server.address.host}:${server.port}/v1/events';
     server.listen((request) async {
       contentTypes.add(request.headers.contentType?.mimeType);
       bodies.add(await utf8.decoder.bind(request).join());

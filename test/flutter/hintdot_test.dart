@@ -79,7 +79,24 @@ void main() {
     expect(sent['platform'], isNotEmpty);
     expect(sent['engine'], 'flutter');
     expect(sent['screen_name'], 'home');
-    expect(transport.bodies.last['debug'], isTrue, reason: 'a test run is not a release build');
+    expect(transport.bodies.last.containsKey('debug'), isFalse, reason: 'builds are kept apart by key, not by a flag');
+  });
+
+  /* Scenario P5: debugPrint lines, the errors the SDK sees and lines handed to addLogLine are kept, the SDK's own are not. */
+  test("debugPrint lines, errors and addLogLine are kept for a message's attached log", () async {
+    await init();
+    debugPrint('Loaded level 3');
+    debugPrint('[hintdot_flutter] the SDK\'s own line');
+    HintDot.addLogLine('from the app logger');
+    PlatformDispatcher.instance.onError!(StateError('boom'), StackTrace.current);
+    HintDot.sendFeedback('It broke', category: HintDotFeedbackCategory.bug, attachDetails: true);
+    for (var i = 0; i < 10; i++) {
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    final message = transport.events.firstWhere((e) => e['name'] == 'feedback');
+    expect(message['text'], 'It broke');
+    expect(message['log'], 'Loaded level 3\nfrom the app logger\nStateError: Bad state: boom');
   });
 
   test('a second init is ignored with a warning', () async {

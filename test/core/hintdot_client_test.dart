@@ -4,9 +4,9 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hintdot_flutter/src/core/event_queue.dart';
-import 'package:hintdot_flutter/src/core/event_rules.dart';
 import 'package:hintdot_flutter/src/core/hintdot_client.dart';
 import 'package:hintdot_flutter/src/core/hintdot_config.dart';
+import 'package:hintdot_flutter/src/core/hintdot_event.dart';
 import 'package:hintdot_flutter/src/core/host.dart';
 import 'package:hintdot_flutter/src/core/state_store.dart';
 
@@ -32,28 +32,8 @@ void main() {
           String build = '10',
           bool reportErrors = true,
           String? dataDirectory}) =>
-      HintDotClient(
-        HintDotConfig(
-          apiKey: 'key',
-          endpoint: 'http://localhost:8080/',
-          mode: mode,
-          appVersion: version,
-          appBuild: build,
-          platform: 'android',
-          sdk: 'flutter/0.1.0',
-          engine: 'flutter',
-          engineVersion: '3.47.1',
-          reportErrors: reportErrors,
-        ),
-        HintDotHost(
-          transport: transport,
-          dataDirectory: dataDirectory ?? temp.path,
-          clock: clock,
-          log: log,
-          random: seeded(),
-          deviceProps: () => {'device_model': 'Pixel 9', 'device_type': 'mobile'},
-        ),
-      );
+      testClient(temp, clock, transport, log,
+          mode: mode, version: version, build: build, reportErrors: reportErrors, dataDirectory: dataDirectory);
 
   /* Sends everything queued and returns every event the server got, in order. */
   Future<List<Map<String, Object?>>> sent(HintDotClient c, {int rounds = 10}) async {
@@ -83,7 +63,7 @@ void main() {
   });
 
   /* Scenario C1. */
-  test('full mode holds events in memory until the yes, then the same session goes on with an install id', () async {
+  test('full mode collects nothing before the yes, and the yes starts the session with an install id', () async {
     final c = client(mode: HintDotMode.full)..start();
     c.track('before');
     clock.advance(const Duration(minutes: 2));
@@ -93,17 +73,19 @@ void main() {
     expect(transport.bodies, isEmpty, reason: 'nothing sent');
     expect(File('${c.directory}/state.json').existsSync(), isFalse, reason: 'nothing on disk');
 
+    final yes = clock.utcNow;
     c.setConsent(true);
     c.track('after');
     final events = await sent(c);
-    expect(names(events), ['session_start', 'before', 'heartbeat', 'first_launch', 'after']);
+    expect(names(events), ['session_start', 'first_launch', 'after'], reason: 'nothing from before the answer');
+    expect(events.first['client_timestamp'], HintDotEvent.iso(yes), reason: 'the session starts at the yes');
     final id = events.first['install_id'];
     expect(id, isA<String>());
-    expect(events.map((e) => e['install_id']), everyElement(id), reason: 'the held events too');
+    expect(events.map((e) => e['install_id']), everyElement(id));
     expect(events.any((e) => e.containsKey('anon_id')), isFalse);
     expect(events.map((e) => e['session_num']), everyElement(1));
     expect(events.map((e) => e['session_id']).toSet(), hasLength(1), reason: 'one session');
-    expect(events.map((e) => e['seq']), [0, 1, 2, 3, 4]);
+    expect(events.map((e) => e['seq']), [0, 1, 2]);
   });
 
   /* Scenario C1: the next launch keeps the id and counts its sessions. */
@@ -177,8 +159,8 @@ void main() {
     expect(transport.bodies, isEmpty);
   });
 
-  /* Scenario C3: a "no" before any answer drops what was held. */
-  test('a no before any yes drops the held events and sends nothing', () async {
+  /* Scenario C3: a "no" before any answer sends nothing. */
+  test('a no before any yes sends nothing', () async {
     final c = client(mode: HintDotMode.full)..start();
     c.track('a');
     c.setConsent(false);
@@ -236,71 +218,6 @@ void main() {
     final events = await sent(next);
     expect(names(events), ['session_start', 'first_launch'], reason: 'no recovered session from the first run');
     expect(events.map((e) => e['session_num']), everyElement(1));
-  });
-
-  /* Scenario C10. */
-  test('held events are capped with one warning', () async {
-    final c = client(mode: HintDotMode.full)..start();
-    for (var i = 0; i < HintDotClient.maxHeld + 10; i++) {
-      c.track('e');
-    }
-    c.setConsent(true);
-    expect(c.queue.count(), HintDotClient.maxHeld + 1, reason: 'the held ones, then first_launch');
-    expect(log.warnings.where((w) => w.contains('held')), hasLength(1));
-
-    c.setOptOut(true);
-    c.setOptOut(false);
-    for (var i = 0; i < HintDotClient.maxHeld + 10; i++) {
-      c.track('e');
-    }
-    expect(log.warnings.where((w) => w.contains('held')), hasLength(2), reason: 'the next wait warns again');
-  });
-
-  /* Scenario C10: a full hold keeps the session starts and ends, so a yes numbers every session. */
-  test('a full hold still keeps every session start and end', () async {
-    final c = client(mode: HintDotMode.full)..start();
-    for (var i = 0; i < HintDotClient.maxHeld + 10; i++) {
-      c.track('e');
-    }
-    await c.setActive(false);
-    clock.advance(const Duration(minutes: 31));
-    await c.setActive(true);
-    c.setConsent(true);
-    final events = await sent(c, rounds: 100);
-    expect(events, hasLength(HintDotClient.maxHeld + 3), reason: 'the held ones, the new start and end, first_launch');
-    List<Map<String, Object?>> session(String id) =>
-        events.where((e) => e['session_id'] == id).toList();
-    final ids = events.map((e) => e['session_id'] as String).toSet();
-    expect(ids, hasLength(2));
-    final secondId = events.firstWhere((e) => e['name'] == 'first_launch')['session_id'] as String;
-    final first = session(ids.firstWhere((id) => id != secondId));
-    final second = session(secondId);
-    expect(names(first).first, 'session_start');
-    expect(names(first).last, 'session_end');
-    expect(first.last['props'], containsPair('reason', 'timeout'));
-    expect(first.map((e) => e['session_num']), everyElement(1));
-    expect(names(second), ['session_start', 'first_launch']);
-    expect(second.map((e) => e['session_num']), everyElement(2));
-    expect(second.map((e) => e['seq']), [0, 1]);
-  });
-
-  /* Scenarios C10 and Q5: held events past the queue's size cap still leave every session start and end. */
-  test('held events past the queue cap keep every session start and end', () async {
-    final c = client(mode: HintDotMode.full)..start();
-    /* The largest props the rules allow, two bytes a character: 1000 of them are over the 10 MB cap. */
-    final props = {for (var i = 0; i < EventRules.maxProps; i++) 'p$i': 'я' * EventRules.maxValueLength};
-    for (var i = 0; i < HintDotClient.maxHeld; i++) {
-      c.track('e', props);
-    }
-    await c.setActive(false);
-    clock.advance(const Duration(minutes: 31));
-    await c.setActive(true);
-    c.setConsent(true);
-    final events = await sent(c, rounds: 100);
-    expect(events.length, lessThan(HintDotClient.maxHeld), reason: 'the cap made room');
-    expect(names(events).where((n) => n == 'session_start'), hasLength(2));
-    expect(names(events).where((n) => n == 'session_end'), hasLength(1));
-    expect(names(events).where((n) => n == 'first_launch'), hasLength(1));
   });
 
   /* Scenario C6. */
@@ -716,13 +633,13 @@ void main() {
   });
 
   /* Scenario S6. */
-  test('full mode holds heartbeats before the player answers and sends them after a yes', () async {
+  test('full mode sends no heartbeat before the player answers', () async {
     final c = client(mode: HintDotMode.full)..start();
     clock.advance(HintDotClient.heartbeatInterval);
     await c.tick();
     expect(transport.bodies, isEmpty);
     c.setConsent(true);
-    expect(names(await sent(c)), ['session_start', 'heartbeat', 'first_launch']);
+    expect(names(await sent(c)), ['session_start', 'first_launch'], reason: 'no session before the answer');
   });
 
   /* Scenario N14: going to the background during a request sends right after its answer. */

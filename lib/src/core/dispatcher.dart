@@ -13,11 +13,10 @@ final class DispatcherSettings {
     required this.url,
     required this.apiKey,
     required this.sdk,
-    required this.debug,
     required this.interval,
   });
 
-  /// The ingestion URL, `…/api/v1/events`.
+  /// The ingestion URL, `…/v1/events`.
   final String url;
 
   /// The app's ingestion key.
@@ -25,9 +24,6 @@ final class DispatcherSettings {
 
   /// The SDK and its version, `flutter/0.1.0`: marks the batch as an SDK's.
   final String sdk;
-
-  /// True for debug and profile builds and emulators: the server hides them in reports.
-  final bool debug;
 
   /// How often to look for queued batches while nothing else asks for a send.
   final Duration interval;
@@ -57,6 +53,12 @@ final class Dispatcher {
   bool _flushRequested = false;
   bool _closed = false;
 
+  /* Events held in memory only (hold), oldest first. Each goes in a request of its own, before the queue. */
+  final List<String> _held = [];
+
+  /// The most events [hold] keeps. A further one drops the oldest.
+  static const maxHeld = 50;
+
   /// True once the server answered 401: nothing is sent until the next launch. The queue is kept.
   bool get stopped => _stopped;
 
@@ -64,18 +66,29 @@ final class Dispatcher {
   bool get inFlight => _inFlight;
 
   /// Starts an attempt when one is due: the interval has passed or [flush] was called, no backoff
-  /// runs, no request is in flight. Seals the batch being filled first, so the newest events go
-  /// too. Completes when the attempt's answer is applied and, when [flush] was called meanwhile, the
-  /// attempt that follows it at once. Never throws.
-  Future<void> tick() async {
+  /// runs, no request is in flight. An event held in memory ([hold]) goes first, alone. Else seals the batch
+  /// being filled, so the newest events go too. Completes when the attempt's answer is applied and, when [flush]
+  /// was called meanwhile, the attempt that follows it at once. Never throws. [heldOnly] sends only what [hold]
+  /// keeps and leaves the queue alone.
+  Future<void> tick({bool heldOnly = false}) async {
     final now = _clock.utcNow;
     if (_closed || _inFlight || _stopped || now.isBefore(_backoffUntil) || (now.isBefore(_nextLook) && !_flushRequested)) {
       return;
     }
+    if (heldOnly && _held.isEmpty) {
+      return;
+    }
     _nextLook = now.add(_settings.interval);
     _flushRequested = false;
-    _queue.seal();
-    final file = _queue.oldest();
+    final held = _held.isNotEmpty;
+    final QueuedFile? file;
+    if (held) {
+      /* A held event has no file: the answer takes it out of memory. */
+      file = QueuedFile('', [_held.first]);
+    } else {
+      _queue.seal();
+      file = _queue.oldest();
+    }
     if (file == null) {
       return;
     }
@@ -88,11 +101,23 @@ final class Dispatcher {
       _log.warn('Sending failed: $e');
     }
     _inFlight = false;
-    _onAnswer(file, result);
+    _onAnswer(file, result, held: held);
     /* Asked for during the request: an app going to the background may be suspended before the timer's next tick. */
     if (_flushRequested) {
-      await tick();
+      await tick(heldOnly: heldOnly);
     }
+  }
+
+  /// Keeps one event line in memory only, never on disk, and sends it at the next [tick] that may send, before the
+  /// queue. A failed send keeps it for the next try while the app runs. Past [maxHeld] the oldest is dropped with a
+  /// warning.
+  void hold(String json) {
+    if (_held.length >= maxHeld) {
+      _held.removeAt(0);
+      _log.warn('More than $maxHeld events wait in memory to be sent: the oldest was dropped.');
+    }
+    _held.add(json);
+    _flushRequested = true;
   }
 
   /// Makes the next [tick] that may send do so without waiting for the interval: at once, right after
@@ -107,7 +132,7 @@ final class Dispatcher {
     _closed = true;
   }
 
-  /// Forgets the backoff and a pending [flush]: the queue was cleared.
+  /// Forgets the backoff and a pending [flush]: the queue was cleared. Events held in memory stay.
   void reset() {
     _failures = 0;
     _backoffUntil = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
@@ -149,24 +174,24 @@ final class Dispatcher {
     }
   }
 
-  void _onAnswer(QueuedFile file, HttpResult result) {
+  void _onAnswer(QueuedFile file, HttpResult result, {required bool held}) {
     final decision = SendPolicy.decide(result, _failures + 1, _random);
     final now = _clock.utcNow;
     switch (decision.action) {
       case SendAction.delete:
         _logRefused(file, result.body);
-        _queue.delete(file);
+        _remove(file, held: held);
       case SendAction.drop:
         _log.warn('The server rejected a batch of ${file.lines.length} event(s) with HTTP '
             '${result.status}; it was dropped.');
-        _queue.delete(file);
+        _remove(file, held: held);
       case SendAction.split:
-        switch (_queue.split(file)) {
+        switch (held ? SplitOutcome.singleEvent : _queue.split(file)) {
           case SplitOutcome.split:
             break;
           case SplitOutcome.singleEvent:
             _log.warn('An event is larger than the server accepts (HTTP 413); it was dropped.');
-            _queue.delete(file);
+            _remove(file, held: held);
           case SplitOutcome.failed:
             /* The batch stays whole: it is split at a later attempt, after a pause as for a failed send. */
             _failures++;
@@ -183,10 +208,24 @@ final class Dispatcher {
         _backoffUntil = now.add(decision.delay);
         return;
     }
-    /* Answered: the rest of a backlog goes at the next tick, new events at the interval. */
+    /*
+     * Answered: the rest of a backlog goes at the next tick, new events at the interval. A held event took the
+     * attempt a flush asked for, so the queue is looked at next too.
+     */
     _failures = 0;
     _backoffUntil = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
-    _nextLook = _queue.hasSealed() ? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true) : now.add(_settings.interval);
+    _nextLook = held || _held.isNotEmpty || _queue.hasSealed()
+        ? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true)
+        : now.add(_settings.interval);
+  }
+
+  /* Takes a sent or dropped batch away: a held event from memory, a queued batch from disk. */
+  void _remove(QueuedFile file, {required bool held}) {
+    if (held) {
+      _held.remove(file.lines.first);
+    } else {
+      _queue.delete(file);
+    }
   }
 
   String _body(QueuedFile file, DateTime now) {
@@ -197,8 +236,6 @@ final class Dispatcher {
       ..write(jsonEncode(HintDotEvent.iso(now)))
       ..write(',"sdk":')
       ..write(jsonEncode(_settings.sdk))
-      ..write(',"debug":')
-      ..write(_settings.debug ? 'true' : 'false')
       ..write(',"events":[')
       ..writeAll(file.lines, ',')
       ..write(']}');

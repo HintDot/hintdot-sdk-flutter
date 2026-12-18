@@ -1,3 +1,19 @@
+## 0.1.0-rc.4
+
+* **Events go to `/v1/events`**, not `/api/v1/events`. The endpoint stays `https://api.hintdot.com`, and the
+  service still accepts the old path from earlier versions.
+* **User feedback:** `HintDot.sendFeedback(text, category: HintDotFeedbackCategory.bug, props: ..., attachDetails:
+  ...)` sends a message the user wrote in the app's own form, at once. With consent, or in anonymous mode, it belongs
+  to the session, so the Feedback screen shows what the user did before it. Without consent it is still sent, as the
+  message alone, held in memory and never written to disk. With `attachDetails` it carries the app's last log lines:
+  what `debugPrint` printed, the errors the SDK saw and lines handed to `HintDot.addLogLine`, every absolute path cut
+  to its file name and every URL without its query. At most 5 messages a minute.
+* **Nothing before the user answers:** full mode no longer keeps events in memory until the consent answer. They
+  are dropped, and a "yes" starts the install's first session at that moment, with `session_start` and
+  `first_launch`.
+* **No `debug` field in a batch:** the server keeps builds apart by key, one app per build kind, and never read
+  it. Debug and profile builds still send every 2 seconds.
+
 ## 0.1.0-rc.3
 
 Changes since rc.2:

@@ -9,6 +9,7 @@
 /// ```
 library;
 
+export 'src/core/feedback.dart' show HintDotFeedbackCategory;
 export 'src/core/hintdot_config.dart' show HintDotMode;
 export 'src/core/host.dart' show HintDotLog;
 export 'src/core/state_store.dart' show HintDotConsent;

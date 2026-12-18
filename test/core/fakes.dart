@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:hintdot_flutter/src/core/hintdot_client.dart';
+import 'package:hintdot_flutter/src/core/hintdot_config.dart';
 import 'package:hintdot_flutter/src/core/host.dart';
 
 /// A clock the test moves by hand.
@@ -74,3 +76,33 @@ final class TempDir {
 
 /// A seeded random source, so ids and jitter repeat between runs.
 Random seeded() => Random(7);
+
+/// The client every client test uses: an Android app on a Pixel, on the given fakes.
+HintDotClient testClient(TempDir temp, FakeClock clock, FakeTransport transport, MemoryLog log,
+        {HintDotMode mode = HintDotMode.anonymous,
+        String version = '1.0.0',
+        String build = '10',
+        bool reportErrors = true,
+        String? dataDirectory}) =>
+    HintDotClient(
+      HintDotConfig(
+        apiKey: 'key',
+        endpoint: 'http://localhost:8080/',
+        mode: mode,
+        appVersion: version,
+        appBuild: build,
+        platform: 'android',
+        sdk: 'flutter/0.1.0',
+        engine: 'flutter',
+        engineVersion: '3.47.1',
+        reportErrors: reportErrors,
+      ),
+      HintDotHost(
+        transport: transport,
+        dataDirectory: dataDirectory ?? temp.path,
+        clock: clock,
+        log: log,
+        random: seeded(),
+        deviceProps: () => {'device_model': 'Pixel 9', 'device_type': 'mobile'},
+      ),
+    );

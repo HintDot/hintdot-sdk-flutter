@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'feedback.dart';
 import 'host.dart';
 import 'uuid_v7.dart';
 
@@ -65,9 +66,11 @@ final class EventQueue {
   int _currentBytes = 0;
   bool _currentEndsCleanly = true;
 
-  /// True for the events the size cap never drops (`session_start` and `session_end`): retention
-  /// and session length are built from them, and they are two small lines a session.
-  static bool isEssential(String? name) => name == 'session_start' || name == 'session_end';
+  /// True for the events the size cap never drops (`session_start`, `session_end` and a user's `feedback`):
+  /// retention and session length are built from them, a message is what the user chose to send, and they are a few
+  /// small lines a session.
+  static bool isEssential(String? name) =>
+      name == 'session_start' || name == 'session_end' || name == FeedbackRules.eventName;
 
   /// Queues one event line. When the folder would grow past the size cap, the oldest sealed batches
   /// lose their other events first, keeping the essential ones ([isEssential]). An [essential]
@@ -246,7 +249,7 @@ final class EventQueue {
 
   /*
    * The time a new batch is named by: a millisecond after the newest waiting batch at the earliest. Two UUIDs of
-   * one millisecond sort at random, and a release of held events seals many batches in one, so the folder would no
+   * one millisecond sort at random, and a burst of events can seal many batches in one, so the folder would no
    * longer sort by age: the size cap would drop a random batch and the sending would mix the order.
    */
   DateTime _sealTime(List<_Sealed> sealed) {
