@@ -33,7 +33,12 @@ HintDot.screen('checkout');            // for a screen that is not a named route
 HintDot.reportError(error, stack);     // a caught error the Errors screen should show
 HintDot.setConsent(true);              // full mode: nothing sent before this, an install id after
 HintDot.setOptOut(true);               // "do not count me" in settings: nothing is sent at all
+HintDot.sendFeedback(text, category: HintDotFeedbackCategory.bug, attachDetails: details); // the app's own form
 ```
+
+`sendFeedback` takes what the user wrote and whether the user ticked "Attach technical details" in the app's form
+(off until ticked): then the app's last log lines go with the message, what `debugPrint` printed and lines handed to
+`HintDot.addLogLine`. Without consent the message is still sent, alone, with no id or session.
 
 ## What it sends
 

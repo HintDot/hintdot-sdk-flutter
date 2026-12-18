@@ -32,28 +32,8 @@ void main() {
           String build = '10',
           bool reportErrors = true,
           String? dataDirectory}) =>
-      HintDotClient(
-        HintDotConfig(
-          apiKey: 'key',
-          endpoint: 'http://localhost:8080/',
-          mode: mode,
-          appVersion: version,
-          appBuild: build,
-          platform: 'android',
-          sdk: 'flutter/0.1.0',
-          engine: 'flutter',
-          engineVersion: '3.47.1',
-          reportErrors: reportErrors,
-        ),
-        HintDotHost(
-          transport: transport,
-          dataDirectory: dataDirectory ?? temp.path,
-          clock: clock,
-          log: log,
-          random: seeded(),
-          deviceProps: () => {'device_model': 'Pixel 9', 'device_type': 'mobile'},
-        ),
-      );
+      testClient(temp, clock, transport, log,
+          mode: mode, version: version, build: build, reportErrors: reportErrors, dataDirectory: dataDirectory);
 
   /* Sends everything queued and returns every event the server got, in order. */
   Future<List<Map<String, Object?>>> sent(HintDotClient c, {int rounds = 10}) async {

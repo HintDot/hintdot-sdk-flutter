@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
+import '../core/feedback.dart';
 import '../core/hintdot_client.dart';
 import '../core/hintdot_config.dart';
 import '../core/host.dart';
@@ -15,8 +16,8 @@ import 'http_transport.dart';
 
 /// The SDK's entry point.
 ///
-/// Call [init] once, early in `main`. [track], [screen], [reportError], [setConsent] and [flush]
-/// never throw. Calls made before [init] completes are held in memory (at most
+/// Call [init] once, early in `main`. [track], [screen], [reportError], [setConsent], [sendFeedback],
+/// [addLogLine] and [flush] never throw. Calls made before [init] completes are held in memory (at most
 /// [maxPendingCalls]) and replayed when it does, timed at that moment.
 abstract final class HintDot {
   /// The package version, sent as `flutter/<version>`. Matches `pubspec.yaml`.
@@ -116,6 +117,7 @@ abstract final class HintDot {
     client.start(active: WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed);
     _client = client;
     _hookErrors(client);
+    _hookDebugPrint(client);
     _lifecycle = _Lifecycle(client);
     WidgetsBinding.instance.addObserver(_lifecycle!);
     _timer = Timer.periodic(const Duration(seconds: 1), (_) => unawaited(client.tick()));
@@ -144,6 +146,31 @@ abstract final class HintDot {
   /// [HintDotClient.setOptOut]): `true` deletes what is queued and sends nothing, also on later
   /// launches. `false` starts again as on a first launch, with no consent answer.
   static void setOptOut(bool optedOut) => _call((c) => c.setOptOut(optedOut));
+
+  /// Sends a message the user wrote in the app's own feedback form, without waiting for the send interval. The SDK
+  /// draws no form: the app shows its own, with an "Attach technical details" check that is off until the user ticks
+  /// it, and the list of what it attaches under it: app version, platform and the last lines of the app's log.
+  ///
+  /// With consent, or in anonymous mode, the message belongs to the user's session like any event, so the Feedback
+  /// screen shows what the user did before it. Without consent it is still sent, as the message alone: no install
+  /// id, session or device, and the version and platform only when the user attached the details. An empty text is
+  /// not sent, one over 4,096 characters is cut, and more than 5 messages a minute are dropped, each with a console
+  /// warning.
+  ///
+  /// [attachDetails]: the last 4,096 characters of the log go with the message, every absolute path cut to its file
+  /// name. The log is what `debugPrint` printed and the errors the SDK saw, and any line handed to [addLogLine].
+  static void sendFeedback(String text,
+          {HintDotFeedbackCategory? category, Map<String, Object?>? props, bool attachDetails = false}) =>
+      _call((c) {
+        c.sendFeedback(text, category: category, props: props, attachDetails: attachDetails);
+        /* Now, not at the next tick: a user often leaves the app right after writing. */
+        unawaited(c.tick());
+      });
+
+  /// Keeps one line of the app's log for a message that attaches it ([sendFeedback]), for an app with its own
+  /// logger (`Logger.root.onRecord.listen((r) => HintDot.addLogLine(r.message))`). Kept in memory only, never sent
+  /// otherwise. `debugPrint` lines are kept without it.
+  static void addLogLine(String line) => _call((c) => c.addLogLine(line));
 
   /// Sends the queued events at the next tick, without waiting for the interval.
   static void flush() => _call((c) => c.flush());
@@ -185,8 +212,24 @@ abstract final class HintDot {
     };
   }
 
+  /* Every debugPrint line, chained to the function already set, is kept for a message's attached log. The SDK's own are not. */
+  static void _hookDebugPrint(HintDotClient client) {
+    final previous = debugPrint;
+    debugPrint = (String? message, {int? wrapWidth}) {
+      if (message != null && !message.startsWith(_DebugLog.prefix)) {
+        try {
+          client.addLogLine(message);
+        } on Object catch (e) {
+          _log.warn('The SDK failed to keep a log line: $e');
+        }
+      }
+      previous(message, wrapWidth: wrapWidth);
+    };
+  }
+
   static void _report(HintDotClient client, Object error, StackTrace? stack) {
     try {
+      client.addLogLine('${error.runtimeType}: $error');
       client.reportError(error.runtimeType.toString(), error.toString(), stack?.toString() ?? '');
     } on Object catch (e) {
       _log.warn('The SDK failed to report an error: $e');
@@ -241,10 +284,13 @@ final class _Lifecycle with WidgetsBindingObserver {
 final class _DebugLog implements HintDotLog {
   const _DebugLog();
 
+  /* What starts every line the SDK prints, so its own lines are never kept for a message. */
+  static const prefix = '[hintdot_flutter] ';
+
   @override
   void warn(String message) {
     if (kDebugMode) {
-      debugPrint('[hintdot_flutter] $message');
+      debugPrint('$prefix$message');
     }
   }
 }

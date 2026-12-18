@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:io';
 
 import 'anonymous_id.dart';
@@ -5,6 +6,7 @@ import 'dispatcher.dart';
 import 'error_filter.dart';
 import 'event_queue.dart';
 import 'event_rules.dart';
+import 'feedback.dart';
 import 'hintdot_config.dart';
 import 'hintdot_event.dart';
 import 'host.dart';
@@ -110,6 +112,11 @@ final class HintDotClient {
   DateTime _lastEmit = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
   String _screen = '';
   int _screenEngagedAt = 0;
+  final LogTail _logTail = LogTail();
+
+  /* When this run's last messages were sent, for FeedbackRules.maxPerMinute. */
+  final Queue<DateTime> _feedbackSent = Queue();
+  bool _feedbackLimitWarned = false;
 
   /// The user's stored consent answer.
   HintDotConsent get consent => _state.consent;
@@ -226,6 +233,89 @@ final class HintDotClient {
     }
     _trackLocked('error', {'message': cutMessage, 'type': cutType}, now, stack: sent, frames: frames);
   }
+
+  /// Sends a message the user wrote in the app's own form, with the category the user picked. It goes with the next
+  /// [tick], without waiting for the send interval: a user often leaves right after writing.
+  ///
+  /// With the user's consent, or in anonymous mode, it is an event of the open session like any other: it carries
+  /// the install id or the anonymous id, the session and the next number in it, and waits in the queue on disk while
+  /// offline. Without consent (full mode before the answer, after a "no", after [setOptOut]) it is still sent,
+  /// because the user asked to send it, but as the message alone: no install id, anonymous id, session or session
+  /// number, and nothing else is collected because of it. Such a message is held in memory only, never on disk, and
+  /// a failed send is tried again while the app runs.
+  ///
+  /// [attachDetails] is the user's answer to the form's "Attach technical details" check, off unless the user ticks
+  /// it. On, the message carries the app's last log lines ([addLogLine]), every absolute path cut to its file name.
+  /// Without consent it also adds the app's version, build, platform and framework.
+  ///
+  /// Checked here, each with a warning: an empty or blank text is not sent, one over
+  /// [FeedbackRules.maxTextLength] characters is sent cut, properties that break [EventRules] are left out, and more
+  /// than [FeedbackRules.maxPerMinute] messages a minute are dropped.
+  void sendFeedback(String text,
+      {HintDotFeedbackCategory? category, Map<String, Object?>? props, bool attachDetails = false}) {
+    if (!_open) {
+      return;
+    }
+    final message = FeedbackRules.text(text);
+    if (message == null) {
+      _log.warn('A feedback message without text is not sent.');
+      return;
+    }
+    if (message.cut) {
+      _log.warn('A feedback message is longer than ${FeedbackRules.maxTextLength} characters: it is sent cut.');
+    }
+    final now = _host.clock.utcNow;
+    if (!FeedbackRules.admit(_feedbackSent, now)) {
+      if (!_feedbackLimitWarned) {
+        _log.warn('More than ${FeedbackRules.maxPerMinute} feedback messages in a minute: further ones are dropped.');
+        _feedbackLimitWarned = true;
+      }
+      return;
+    }
+    _feedbackLimitWarned = false;
+    final clean = FeedbackRules.props(category, props);
+    if (clean.problem != null) {
+      _log.warn(clean.problem!);
+    }
+    final log = attachDetails ? _logTail.text : '';
+    if (_collecting) {
+      void emit() {
+        final at = _host.clock.utcNow;
+        _ensureSession(at);
+        final current = _tracker.current!;
+        _emit(FeedbackRules.eventName, clean.props, at, current.id, _tracker.nextSeq(), log: log, text: message.text);
+        _dispatcher.flush();
+      }
+
+      if (_waitingForFront) {
+        _holdUntilFront(emit);
+        return;
+      }
+      emit();
+      return;
+    }
+    _dispatcher.hold(HintDotEvent(
+      eventId: UuidV7.create(now, _host.random),
+      name: FeedbackRules.eventName,
+      clientTime: now,
+      sessionId: null,
+      seq: 0,
+      appVersion: attachDetails ? _config.appVersion : null,
+      appBuild: attachDetails ? _config.appBuild : '',
+      screenName: attachDetails ? _screen : '',
+      platform: attachDetails ? _config.platform : null,
+      engine: attachDetails ? _config.engine : '',
+      engineVersion: attachDetails ? _config.engineVersion : '',
+      props: clean.props,
+      log: log,
+      text: message.text,
+    ).toJson());
+  }
+
+  /// Keeps one line of the app's log in memory for a message that attaches it ([sendFeedback]): the last
+  /// [LogTail.maxLength] characters, every absolute path cut to its file name. Never written to disk or sent
+  /// otherwise.
+  void addLogLine(String line) => _logTail.add(line);
 
   /// Records the user's answer. It is stored, so later launches keep it. In full mode `true` gives
   /// the install a new id and starts its first session, with `session_start` and `first_launch`:
@@ -345,9 +435,15 @@ final class HintDotClient {
 
   /// The periodic tick: times the session out, saves it every [saveInterval], sends a `heartbeat`
   /// when the active session queued nothing for [heartbeatInterval], writes the queue and sends
-  /// when a send is due. Completes when a started send is answered.
+  /// when a send is due. While nothing is collected it sends only a message held in memory ([sendFeedback]).
+  /// Completes when a started send is answered.
   Future<void> tick() async {
-    if (!_open || !_collecting) {
+    if (!_open) {
+      return;
+    }
+    if (!_collecting) {
+      /* Only a message held in memory (sendFeedback) may go. */
+      await _dispatcher.tick(heldOnly: true);
       return;
     }
     final now = _host.clock.utcNow;
@@ -531,7 +627,7 @@ final class HintDotClient {
   }
 
   void _emit(String name, Map<String, Object?> props, DateTime at, String sessionId, int seq,
-      {String stack = '', List<StackFrame> frames = const [], String? screen}) {
+      {String stack = '', List<StackFrame> frames = const [], String? screen, String log = '', String? text}) {
     final event = HintDotEvent(
       eventId: UuidV7.create(_host.clock.utcNow, _host.random),
       name: name,
@@ -550,6 +646,8 @@ final class HintDotClient {
       props: props,
       stack: stack,
       frames: frames,
+      log: log,
+      text: text,
     );
     _lastEmit = _host.clock.utcNow;
     queue.append(event.toJson(), essential: EventQueue.isEssential(name));

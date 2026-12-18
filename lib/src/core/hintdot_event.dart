@@ -24,6 +24,8 @@ final class HintDotEvent {
     this.props = const {},
     this.stack = '',
     this.frames = const [],
+    this.log = '',
+    this.text,
   });
 
   /// A UUID v7 chosen here, so the server can drop a resent copy.
@@ -42,14 +44,15 @@ final class HintDotEvent {
   /// otherwise, and then not sent.
   final String? anonId;
 
-  /// The SDK session the event belongs to.
-  final String sessionId;
+  /// The SDK session the event belongs to. Null only for a user's message sent without consent: neither it nor
+  /// [seq] is sent.
+  final String? sessionId;
 
   /// The event's number within its session, from 0.
   final int seq;
 
-  /// The app's version (`versionName`, `CFBundleShortVersionString`). Empty when unknown.
-  final String appVersion;
+  /// The app's version (`versionName`, `CFBundleShortVersionString`). Empty when unknown. Null is not sent.
+  final String? appVersion;
 
   /// The build number (`versionCode`, `CFBundleVersion`). Empty when unknown, and then not sent.
   final String appBuild;
@@ -58,8 +61,8 @@ final class HintDotEvent {
   /// unknown, and then not sent.
   final String screenName;
 
-  /// `android` or `ios`.
-  final String platform;
+  /// `android` or `ios`. Null is not sent.
+  final String? platform;
 
   /// The framework (`flutter`). Empty when unknown, and then not sent.
   final String engine;
@@ -79,6 +82,13 @@ final class HintDotEvent {
   /// An `error`'s stack as frames, which the server groups it by. Empty otherwise, not sent.
   final List<StackFrame> frames;
 
+  /// The log lines a user chose to attach to a message. Empty for every other event, and then not sent.
+  final String log;
+
+  /// What the user wrote, for a `feedback` message only: its presence makes the event a message on the server.
+  /// Null for every other event, and then not sent.
+  final String? text;
+
   /// The event as one line of JSON, without a line break.
   String toJson() => jsonEncode({
         'event_id': eventId,
@@ -88,18 +98,20 @@ final class HintDotEvent {
           'install_id': installId
         else if (anonId != null && anonId!.isNotEmpty)
           'anon_id': anonId,
-        'session_id': sessionId,
-        'seq': seq,
-        'app_version': appVersion,
+        if (sessionId != null) 'session_id': sessionId,
+        if (sessionId != null) 'seq': seq,
+        if (appVersion != null) 'app_version': appVersion,
         if (appBuild.isNotEmpty) 'app_build': appBuild,
         if (screenName.isNotEmpty) 'screen_name': screenName,
-        'platform': platform,
+        if (platform != null) 'platform': platform,
         if (engine.isNotEmpty) 'engine': engine,
         if (engineVersion.isNotEmpty) 'engine_version': engineVersion,
         if (sessionNum > 0) 'session_num': sessionNum,
         'props': props,
         if (stack.isNotEmpty) 'stack': stack,
         if (frames.isNotEmpty) 'frames': [for (final frame in frames) frame.toJson()],
+        if (log.isNotEmpty) 'log': log,
+        if (text != null) 'text': text,
       });
 
   /// A UTC time as the server reads it: ISO-8601 with milliseconds and `Z`.

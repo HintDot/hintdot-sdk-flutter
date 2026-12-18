@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'feedback.dart';
 import 'host.dart';
 import 'uuid_v7.dart';
 
@@ -65,9 +66,11 @@ final class EventQueue {
   int _currentBytes = 0;
   bool _currentEndsCleanly = true;
 
-  /// True for the events the size cap never drops (`session_start` and `session_end`): retention
-  /// and session length are built from them, and they are two small lines a session.
-  static bool isEssential(String? name) => name == 'session_start' || name == 'session_end';
+  /// True for the events the size cap never drops (`session_start`, `session_end` and a user's `feedback`):
+  /// retention and session length are built from them, a message is what the user chose to send, and they are a few
+  /// small lines a session.
+  static bool isEssential(String? name) =>
+      name == 'session_start' || name == 'session_end' || name == FeedbackRules.eventName;
 
   /// Queues one event line. When the folder would grow past the size cap, the oldest sealed batches
   /// lose their other events first, keeping the essential ones ([isEssential]). An [essential]
