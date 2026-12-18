@@ -2,7 +2,7 @@ import 'dart:convert';
 
 import 'stack_frame.dart';
 
-/// One event as the SDK queues and sends it: an object of the server's `POST /api/v1/events`
+/// One event as the SDK queues and sends it: an object of the server's `POST /v1/events`
 /// `events` array.
 final class HintDotEvent {
   /// An event. See the fields.

@@ -65,7 +65,7 @@ final class HintDotClient {
   }
 
   /// The ingestion path under [HintDotConfig.endpoint].
-  static const ingestPath = '/api/v1/events';
+  static const ingestPath = '/v1/events';
 
   /// How often the open session is saved for recovery after a kill.
   static const saveInterval = Duration(seconds: 10);

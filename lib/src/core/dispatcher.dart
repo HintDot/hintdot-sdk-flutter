@@ -16,7 +16,7 @@ final class DispatcherSettings {
     required this.interval,
   });
 
-  /// The ingestion URL, `…/api/v1/events`.
+  /// The ingestion URL, `…/v1/events`.
   final String url;
 
   /// The app's ingestion key.

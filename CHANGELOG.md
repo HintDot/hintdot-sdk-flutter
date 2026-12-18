@@ -1,5 +1,7 @@
 ## Unreleased
 
+* **Events go to `/v1/events`**, not `/api/v1/events`. The endpoint stays `https://api.hintdot.com`, and the
+  service still accepts the old path from earlier versions.
 * **User feedback:** `HintDot.sendFeedback(text, category: HintDotFeedbackCategory.bug, props: ..., attachDetails:
   ...)` sends a message the user wrote in the app's own form, at once. With consent, or in anonymous mode, it belongs
   to the session, so the Feedback screen shows what the user did before it. Without consent it is still sent, as the
