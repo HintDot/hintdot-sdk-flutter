@@ -1,6 +1,6 @@
 ## 0.1.0-rc.5
 
-* **`app_update` says what changed:** a new property `changed`, `version` or `rebuild`.
+* **`app_update` says what changed:** a new property `changed` with the value `version` (a new version number) or `rebuild` (a new build of the same version).
 * **The full version in every batch:** `flutter/0.1.0-rc.5`, so a session shows which release it ran.
 
 ## 0.1.0-rc.4
