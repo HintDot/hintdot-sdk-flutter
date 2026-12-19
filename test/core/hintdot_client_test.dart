@@ -364,11 +364,17 @@ void main() {
     expect(start['install_id'], allOf(isNotNull, end['install_id']));
   });
 
-  test('a new version or build is an app_update with the previous ones', () async {
+  /* Scenario U1, U2. */
+  test('a new version or build is an app_update that says what changed', () async {
     client().start();
-    final next = client(version: '1.0.0', build: '11')..start();
-    final update = (await sent(next)).firstWhere((e) => e['name'] == 'app_update');
-    expect(props(update), {'previous_version': '1.0.0', 'previous_build': '10'});
+    final rebuilt = client(version: '1.0.0', build: '11')..start();
+    await sent(rebuilt);
+    final updated = client(version: '1.1.0', build: '11')..start();
+    final updates = [for (final e in await sent(updated)) if (e['name'] == 'app_update') props(e)];
+    expect(updates, [
+      {'previous_version': '1.0.0', 'previous_build': '10', 'changed': 'rebuild'},
+      {'previous_version': '1.0.0', 'previous_build': '11', 'changed': 'version'},
+    ]);
   });
 
   test('an error carries its stack and frames, once per frame per session', () async {

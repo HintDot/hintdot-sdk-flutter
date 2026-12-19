@@ -23,6 +23,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: The tag is the version in the code
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          code="$(sed -n 's/^version: *//p' pubspec.yaml)"
+          if [ "${GITHUB_REF_NAME#v}" != "$code" ]; then
+            echo "::error::The tag $GITHUB_REF_NAME does not match the version $code in the code."
+            exit 1
+          fi
       - uses: subosito/flutter-action@v2
         with:
           channel: stable

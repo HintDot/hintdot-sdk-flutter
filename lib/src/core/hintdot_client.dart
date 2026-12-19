@@ -523,7 +523,14 @@ final class HintDotClient {
     final version = _state.version;
     final build = _state.build;
     if (version != null && (version != _config.appVersion || (build ?? '') != _config.appBuild)) {
-      _trackLocked('app_update', {'previous_version': version, 'previous_build': build ?? ''}, now);
+      _trackLocked(
+          'app_update',
+          {
+            'previous_version': version,
+            'previous_build': build ?? '',
+            'changed': version != _config.appVersion ? 'version' : 'rebuild',
+          },
+          now);
     }
     _state.version = _config.appVersion;
     _state.build = _config.appBuild;

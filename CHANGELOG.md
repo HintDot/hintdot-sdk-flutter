@@ -1,3 +1,9 @@
+## Unreleased
+
+* **The SDK sends its full version:** `flutter/0.1.0-rc.5`, not `flutter/0.1.0` for every release candidate.
+* **`app_update` says what changed:** its new property `changed` is `version` or `rebuild`, next to `previous_version`
+  and `previous_build`.
+
 ## 0.1.0-rc.4
 
 * **Events go to `/v1/events`**, not `/api/v1/events`. The endpoint stays `https://api.hintdot.com`, and the
