@@ -21,7 +21,7 @@ import 'http_transport.dart';
 /// [maxPendingCalls]) and replayed when it does, timed at that moment.
 abstract final class HintDot {
   /// The package version, sent as `flutter/<version>`. Matches `pubspec.yaml`.
-  static const version = '0.1.0-rc.4';
+  static const version = '0.1.0-rc.5';
 
   /// Calls held before [init] completes. Later ones are dropped with a warning.
   static const maxPendingCalls = 1000;

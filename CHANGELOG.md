@@ -1,8 +1,7 @@
-## Unreleased
+## 0.1.0-rc.5
 
-* **The SDK sends its full version:** `flutter/0.1.0-rc.5`, not `flutter/0.1.0` for every release candidate.
-* **`app_update` says what changed:** its new property `changed` is `version` or `rebuild`, next to `previous_version`
-  and `previous_build`.
+* **`app_update` says what changed:** a new property `changed`, `version` or `rebuild`.
+* **The full version in every batch:** `flutter/0.1.0-rc.5`, so a session shows which release it ran.
 
 ## 0.1.0-rc.4
 
