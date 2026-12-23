@@ -49,6 +49,10 @@ final class SdkState {
   /// later launches stay silent.
   bool optedOut = false;
 
+  /// The app's data epoch as the server last named it (`data_epoch` in its answer, epoch milliseconds). Another one
+  /// means the app's data was deleted there. Null before the first answer that names one.
+  int? dataEpoch;
+
   /// The open session, or null when the last one ended properly.
   SessionSnapshot? session;
 }
@@ -107,6 +111,7 @@ final class StateStore {
         'build': state.build,
         'session_count': state.sessionCount,
         'opted_out': state.optedOut,
+        if (state.dataEpoch case final epoch?) 'data_epoch': epoch,
         if (state.session case final session?)
           'session': {
             'id': session.id,
@@ -127,7 +132,8 @@ final class StateStore {
       ..version = _text(json['version'])
       ..build = _text(json['build'])
       ..sessionCount = _number(json['session_count'])
-      ..optedOut = json['opted_out'] == true;
+      ..optedOut = json['opted_out'] == true
+      ..dataEpoch = json['data_epoch'] is int ? json['data_epoch'] as int : null;
     final session = json['session'];
     if (session is Map<String, Object?>) {
       final id = _text(session['id']);

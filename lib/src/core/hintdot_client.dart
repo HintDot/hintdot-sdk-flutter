@@ -1,4 +1,5 @@
 import 'dart:collection';
+import 'dart:convert';
 import 'dart:io';
 
 import 'anonymous_id.dart';
@@ -59,6 +60,9 @@ final class HintDotClient {
         apiKey: _config.apiKey,
         sdk: _config.sdk,
         interval: _config.debug ? debugSendInterval : sendInterval,
+        dataEpoch: _onDataEpoch,
+        dataEpochChanged: _onDataEpochChanged,
+        knownDataEpoch: () => _collecting ? _state.dataEpoch : null,
       ),
     );
     _parser = StackParser(inAppIncludes: _config.inAppIncludes, inAppExcludes: _config.inAppExcludes);
@@ -451,6 +455,10 @@ final class HintDotClient {
     if (quietSince != null) {
       _endSession('timeout', quietSince);
     }
+    /* In use with no session open: the app's data was deleted on the server and its session went with it. */
+    if (_tracker.active && _tracker.current == null && !_waitingForFront) {
+      _startSession(now);
+    }
     if (_tracker.current != null && now.difference(_lastSave) >= saveInterval) {
       _saveSession(now);
     }
@@ -516,10 +524,6 @@ final class HintDotClient {
       _state.session = null;
     }
     _startSession(now);
-    if (_state.installId != null && !_state.firstLaunchSent) {
-      _trackLocked('first_launch', {}, now);
-      _state.firstLaunchSent = true;
-    }
     final version = _state.version;
     final build = _state.build;
     if (version != null && (version != _config.appVersion || (build ?? '') != _config.appBuild)) {
@@ -615,6 +619,76 @@ final class HintDotClient {
       _screenEngagedAt = 0;
       _emit(screenViewEvent, {}, now, current.id, _tracker.nextSeq());
     }
+    /*
+     * At the install's first session, or its first since the app's data was deleted (_onDataEpoch). Marked sent only
+     * after the session is stored: a kill between the two sends it again in session 2, never loses it.
+     */
+    if (_state.installId != null && !_state.firstLaunchSent) {
+      _emit('first_launch', {}, now, current.id, _tracker.nextSeq());
+      _state.firstLaunchSent = true;
+      _save();
+    }
+  }
+
+  /*
+   * The server named the app's data epoch. Another than the kept one means the app's data was deleted there, so what
+   * the device keeps because the server had it goes: the session count, the first_launch mark and the open session,
+   * whose session_start is gone (no session_end, it would be a row with no start). The next session starts at the next
+   * tick, event or return to the front, as the install's first. The install id, consent and version stay. The first
+   * epoch an install learns is only kept: whether a deletion came before cannot be told. Not collecting, nothing is
+   * kept: the answer was to a message sent without consent, or came after a "no" or an opt-out.
+   */
+  void _onDataEpoch(int epoch) {
+    if (!_open || !_collecting || _state.dataEpoch == epoch) {
+      return;
+    }
+    if (_state.dataEpoch != null) {
+      _startAgain();
+    }
+    _state.dataEpoch = epoch;
+    _save();
+  }
+
+  /*
+   * The server refused a batch made for the kept data epoch (409 DATA_EPOCH_CHANGED), as the app's data was deleted
+   * there, and [refused] holds its lines. Everything queued was made for that data too, so it goes, and the install
+   * starts again from the new epoch. The users' messages stay, those of the refused batch first: one may have been
+   * written offline after the deletion, and the server, judging each by its time, drops the others. A batch built
+   * before the new epoch was kept is refused too: its messages are queued again and nothing else changes.
+   */
+  void _onDataEpochChanged(int epoch, List<String> refused) {
+    if (!_open || !_collecting) {
+      return;
+    }
+    if (_state.dataEpoch == epoch) {
+      for (final line in refused.where(_isMessage)) {
+        queue.append(line, essential: true);
+      }
+      return;
+    }
+    _startAgain();
+    queue.clearKeeping(_isMessage, refused);
+    _state.dataEpoch = epoch;
+    _save();
+  }
+
+  /* True for a queued line of a user's message ([FeedbackRules.eventName]). */
+  static bool _isMessage(String line) {
+    try {
+      final parsed = jsonDecode(line);
+      return parsed is Map && parsed['name'] == FeedbackRules.eventName;
+    } on FormatException {
+      return false;
+    }
+  }
+
+  /* What the device keeps because the server had it goes, as _onDataEpoch says. */
+  void _startAgain() {
+    _state
+      ..firstLaunchSent = false
+      ..sessionCount = 0
+      ..session = null;
+    _tracker.end();
   }
 
   void _endSession(String reason, DateTime at) {

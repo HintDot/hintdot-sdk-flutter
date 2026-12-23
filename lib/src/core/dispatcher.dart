@@ -14,6 +14,9 @@ final class DispatcherSettings {
     required this.apiKey,
     required this.sdk,
     required this.interval,
+    this.dataEpoch,
+    this.dataEpochChanged,
+    this.knownDataEpoch,
   });
 
   /// The ingestion URL, `…/v1/events`.
@@ -27,6 +30,17 @@ final class DispatcherSettings {
 
   /// How often to look for queued batches while nothing else asks for a send.
   final Duration interval;
+
+  /// Told the app's data epoch (`data_epoch`, epoch milliseconds) each accepted batch's answer names. Null: not told.
+  final void Function(int epoch)? dataEpoch;
+
+  /// Told the app's data epoch and the refused batch's lines when the server refused a batch made for another epoch
+  /// (HTTP 409, `DATA_EPOCH_CHANGED`): the app's data was deleted there. The batch is out of the queue by then: the
+  /// listener decides what of it to queue again. Null: not told.
+  final void Function(int epoch, List<String> refused)? dataEpochChanged;
+
+  /// The app's data epoch each batch is made for, read as each envelope is built. Null, or a null answer: none named.
+  final int? Function()? knownDataEpoch;
 }
 
 /// Sends the queue's batches, oldest first and one request at a time, and applies [SendPolicy]
@@ -139,20 +153,38 @@ final class Dispatcher {
     _flushRequested = false;
   }
 
+  /// The app's data epoch a refusal names when the batch was made for another one (409 `DATA_EPOCH_CHANGED`), else null.
+  static int? _changedEpoch(HttpResult result) {
+    final body = result.body;
+    if (result.status != 409 || body == null || body.isEmpty) return null;
+    try {
+      final answer = jsonDecode(body);
+      if (answer is! Map || answer['code'] != 'DATA_EPOCH_CHANGED') return null;
+      final args = answer['args'];
+      final epoch = args is Map ? args['dataEpoch'] : null;
+      return epoch is int ? epoch : null;
+    } on FormatException {
+      return null;
+    }
+  }
+
+  /// The `data` of an accepted batch's answer. Null for a body of another shape: the batch was taken either way.
+  static Map<Object?, Object?>? _answerData(String? body) {
+    if (body == null || body.isEmpty) return null;
+    try {
+      final answer = jsonDecode(body);
+      final data = answer is Map ? answer['data'] : null;
+      return data is Map ? data : null;
+    } on FormatException {
+      return null;
+    }
+  }
+
   /// The events the server stored the batch without, named in its answer as
   /// `refused: [{index, reason, field}]`, index into the batch's events. One warning each, so a rule
-  /// the device does not check (or a newer one) still shows in the console. A body of another shape
-  /// is ignored: the batch was taken either way.
-  void _logRefused(QueuedFile file, String? body) {
-    if (body == null || body.isEmpty) return;
-    Object? answer;
-    try {
-      answer = jsonDecode(body);
-    } on FormatException {
-      return;
-    }
-    final data = answer is Map ? answer['data'] : null;
-    final refused = data is Map ? data['refused'] : null;
+  /// the device does not check (or a newer one) still shows in the console.
+  void _logRefused(QueuedFile file, Map<Object?, Object?>? data) {
+    final refused = data?['refused'];
     if (refused is! List) return;
     for (final entry in refused) {
       if (entry is! Map) continue;
@@ -179,12 +211,23 @@ final class Dispatcher {
     final now = _clock.utcNow;
     switch (decision.action) {
       case SendAction.delete:
-        _logRefused(file, result.body);
+        final data = _answerData(result.body);
+        _logRefused(file, data);
         _remove(file, held: held);
+        final epoch = data?['data_epoch'];
+        if (epoch is int) {
+          _settings.dataEpoch?.call(epoch);
+        }
       case SendAction.drop:
-        _log.warn('The server rejected a batch of ${file.lines.length} event(s) with HTTP '
-            '${result.status}; it was dropped.');
+        final changed = _changedEpoch(result);
+        if (changed == null) {
+          _log.warn('The server rejected a batch of ${file.lines.length} event(s) with HTTP '
+              '${result.status}; it was dropped.');
+        }
         _remove(file, held: held);
+        if (changed != null) {
+          _settings.dataEpochChanged?.call(changed, file.lines);
+        }
       case SendAction.split:
         switch (held ? SplitOutcome.singleEvent : _queue.split(file)) {
           case SplitOutcome.split:
@@ -235,7 +278,12 @@ final class Dispatcher {
       ..write(',"sent_at":')
       ..write(jsonEncode(HintDotEvent.iso(now)))
       ..write(',"sdk":')
-      ..write(jsonEncode(_settings.sdk))
+      ..write(jsonEncode(_settings.sdk));
+    final epoch = _settings.knownDataEpoch?.call();
+    if (epoch != null) {
+      text.write(',"data_epoch":$epoch');
+    }
+    text
       ..write(',"events":[')
       ..writeAll(file.lines, ',')
       ..write(']}');

@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hintdot_flutter/src/core/event_queue.dart';
+import 'package:hintdot_flutter/src/core/feedback.dart';
 import 'package:hintdot_flutter/src/core/hintdot_client.dart';
 import 'package:hintdot_flutter/src/core/hintdot_config.dart';
 import 'package:hintdot_flutter/src/core/hintdot_event.dart';
@@ -722,5 +723,213 @@ void main() {
     final end = props(events[2]);
     expect(end['engaged_ms'] as int, greaterThanOrEqualTo(0));
     expect(end['duration_ms'] as int, greaterThanOrEqualTo(0));
+  });
+
+  /* The server's answer to an accepted batch, naming the app's data epoch. */
+  String epochAnswer(Object epoch) =>
+      '{"success":true,"data":{"accepted":1,"rejected":0,"refused":[],"data_epoch":${jsonEncode(epoch)}}}';
+
+  /* The server refuses the next batches as made for another data epoch than [epoch], until [accept]. */
+  void refuseAsDeleted(int epoch) {
+    transport
+      ..status = 409
+      ..answer = '{"success":false,"message":"The app\'s data was deleted.","code":"DATA_EPOCH_CHANGED",'
+          '"args":{"dataEpoch":$epoch},"data":null}';
+  }
+
+  void accept(int epoch) {
+    transport
+      ..status = 202
+      ..answer = epochAnswer(epoch);
+  }
+
+  /* The events sent from the [from]-th on, heartbeats and the test's own events left out. */
+  List<Map<String, Object?>> sentFrom(int from) => [
+        for (final e in transport.events.skip(from))
+          if (e['name'] != 'heartbeat' && e['name'] != 'ping') e
+      ];
+
+  /* Scenario X1. */
+  test('another data epoch starts the session and first_launch again', () async {
+    final c = client(mode: HintDotMode.full)..start();
+    c.setConsent(true);
+    transport.answer = epochAnswer(1765000000000);
+    await sent(c);
+    final before = transport.events.first;
+    refuseAsDeleted(1766000000000);
+    c.track('ping');
+    await sent(c, rounds: 1);
+    accept(1766000000000);
+    final from = transport.events.length;
+    final stored = jsonDecode(File('${c.directory}/state.json').readAsStringSync()) as Map;
+    expect(stored.containsKey('session'), isFalse, reason: 'a kill now leaves no session to recover');
+    expect(stored['data_epoch'], 1766000000000);
+
+    c.flush();
+    await c.tick();
+
+    final after = sentFrom(from);
+    expect(names(after), ['session_start', 'first_launch']);
+    expect(after.map((e) => e['session_num']), everyElement(1));
+    expect(after.map((e) => e['install_id']), everyElement(before['install_id']));
+    expect(after.first['session_id'], isNot(before['session_id']));
+    expect(names(transport.events), isNot(contains('session_end')), reason: 'the dropped session has no end');
+  });
+
+  /* Scenario X1: anonymous mode has no first_launch. */
+  test('another data epoch in anonymous mode starts a session without first_launch', () async {
+    final c = client()..start();
+    transport.answer = epochAnswer(1765000000000);
+    await sent(c);
+    final before = transport.events.first['session_id'];
+    refuseAsDeleted(1766000000000);
+    c.track('ping');
+    await sent(c, rounds: 1);
+    accept(1766000000000);
+    final from = transport.events.length;
+    c.flush();
+    await c.tick();
+
+    final after = sentFrom(from);
+    expect(names(after), ['session_start']);
+    expect(after.first['session_id'], isNot(before));
+  });
+
+  /* Scenario X2. */
+  test('another data epoch with no session open waits for the next', () async {
+    final c = client(mode: HintDotMode.full)..start();
+    c.setConsent(true);
+    transport.answer = epochAnswer(1765000000000);
+    await sent(c);
+    /* The heartbeat of the step away is answered with the new epoch: the app is in the background. */
+    refuseAsDeleted(1766000000000);
+    await c.setActive(false);
+    accept(1766000000000);
+    final from = transport.events.length;
+    clock.advance(const Duration(minutes: 31));
+    c.flush();
+    await c.tick();
+    expect(sentFrom(from), isEmpty, reason: 'nobody uses the app: no session, and none to end');
+
+    await c.setActive(true);
+    await sent(c);
+
+    final after = sentFrom(from);
+    expect(names(after), ['session_start', 'first_launch']);
+    expect(after.map((e) => e['session_num']), everyElement(1));
+  });
+
+  /* Scenario X4. */
+  test('every batch names the data epoch once known', () async {
+    final c = client()..start();
+    accept(1765000000000);
+    await sent(c);
+    c.track('menu_open');
+    await sent(c);
+
+    expect([for (final body in transport.bodies) body['data_epoch']], [null, 1765000000000]);
+  });
+
+  /* Scenario X1: what was queued for the deleted data is not sent, and another refusal stays a dropped batch. */
+  test('a refusal for deleted data drops the queue without a warning', () async {
+    final c = client()..start();
+    accept(1765000000000);
+    await sent(c);
+    final gate = Completer<void>();
+    transport.hold = gate;
+    c
+      ..track('menu_open')
+      ..flush();
+    final answered = c.tick();
+    c.track('map_open');
+    refuseAsDeleted(1766000000000);
+    transport.hold = null;
+    gate.complete();
+    await answered;
+    accept(1766000000000);
+    await sent(c);
+
+    expect(names(transport.events), isNot(contains('map_open')), reason: 'made for the deleted data');
+    expect(log.warnings, isEmpty);
+
+    transport
+      ..status = 409
+      ..answer = '{"success":false,"message":"Something else."}';
+    c.track('shop_open');
+    await sent(c, rounds: 1);
+    expect(log.warnings, contains(contains('HTTP 409')));
+  });
+
+  /* Scenario X5: the messages outlive a refusal for deleted data, the one of the refused batch first. */
+  test('a refusal for deleted data keeps the messages', () async {
+    final c = client()..start();
+    accept(1765000000000);
+    await sent(c);
+    final gate = Completer<void>();
+    transport.hold = gate;
+    c
+      ..track('menu_open')
+      ..sendFeedback('In the refused batch')
+      ..flush();
+    final answered = c.tick();
+    c
+      ..track('map_open')
+      ..sendFeedback('Behind the batch on the wire');
+    refuseAsDeleted(1766000000000);
+    transport.hold = null;
+    gate.complete();
+    await answered;
+    final events = transport.events.length;
+    final bodies = transport.bodies.length;
+    accept(1766000000000);
+    await sent(c);
+
+    final after = sentFrom(events);
+    expect([for (final e in after) if (e['name'] == FeedbackRules.eventName) e['text']],
+        ['In the refused batch', 'Behind the batch on the wire']);
+    expect(names(after), isNot(contains('map_open')));
+    expect(names(after), isNot(contains('menu_open')));
+    expect({for (final body in transport.bodies.skip(bodies)) body['data_epoch']}, {1766000000000});
+  });
+
+  /* Scenario X1: an accepted answer with another epoch (the reset came while it was on its way) starts again too. */
+  test('an accepted answer with another epoch starts the session again', () async {
+    final c = client(mode: HintDotMode.full)..start();
+    c.setConsent(true);
+    accept(1765000000000);
+    await sent(c);
+    final before = transport.events.first['session_id'];
+    accept(1766000000000);
+    c.track('ping');
+    await sent(c);
+    final from = transport.events.length;
+    c.flush();
+    await c.tick();
+
+    final after = sentFrom(from);
+    expect(names(after), ['session_start', 'first_launch']);
+    expect(after.first['session_id'], isNot(before));
+    expect(after.first['session_num'], 1);
+  });
+
+  /* Scenario X3. */
+  test('the first data epoch keeps the session, an unreadable data epoch is ignored', () async {
+    final c = client(mode: HintDotMode.full)..start();
+    c.setConsent(true);
+    transport.answer = epochAnswer(1765000000000);
+    await sent(c);
+    for (final unreadable in <Object>['1766000000000', 1.5, {}]) {
+      transport.answer = epochAnswer(unreadable);
+      c.track('ping');
+      await sent(c);
+    }
+    transport.answer = epochAnswer(1765000000000);
+    final from = transport.events.length;
+    c.track('map_open');
+    await sent(c);
+
+    expect([for (final e in sentFrom(from)) [e['name'], e['session_num']]], [
+      ['map_open', 1]
+    ]);
   });
 }

@@ -227,6 +227,24 @@ final class EventQueue {
     }
   }
 
+  /// Deletes every queued event as [clear] does, then queues again, in their order, the lines [keep] accepts: first
+  /// those of [older] (lines already taken out of the queue, older than all it holds, as a refused batch), then the
+  /// queue's own. A batch that cannot be read loses its lines with it.
+  void clearKeeping(bool Function(String line) keep, Iterable<String> older) {
+    final sealed = _load();
+    final kept = [
+      ...older.where(keep),
+      for (final file in sealed)
+        if (_isLive(sealed, file.name)) ...?_readLines(file.name)?.where(keep),
+      if (_currentLines > 0) ...?_readLines(_currentName)?.where(keep),
+      ..._pending.where(keep),
+    ];
+    clear();
+    for (final line in kept) {
+      append(line, essential: true);
+    }
+  }
+
   /// True when a sealed batch waits to be sent. Does not read the files.
   bool hasSealed() {
     final sealed = _load();

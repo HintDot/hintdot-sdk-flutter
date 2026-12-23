@@ -1,3 +1,13 @@
+## Unreleased
+
+* **An idea category for feedback:** `HintDotFeedbackCategory.idea` beside `bug` and `other`.
+* **The app's data deleted on HintDot starts the install again:** the SDK keeps the data epoch each answer names and
+  sends it with every batch. A batch the server refuses as made for deleted data (HTTP 409, `DATA_EPOCH_CHANGED`)
+  drops what was queued but the users' feedback messages, which go again (one written offline after the deletion is
+  kept), ends the open session without a `session_end` and starts a new one at the next tick, event or return to the
+  front, with `session_start`, `session_num` 1 and `first_launch`, under the same install id. Retention and the
+  first-session funnel see the user again without a restart of the app.
+
 ## 0.1.0-rc.5
 
 * **`app_update` says what changed:** a new property `changed` with the value `version` (a new version number) or `rebuild` (a new build of the same version).
