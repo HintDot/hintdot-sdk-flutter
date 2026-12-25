@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:hintdot_flutter/src/core/hintdot_client.dart';
 import 'package:hintdot_flutter/src/core/hintdot_config.dart';
 import 'package:hintdot_flutter/src/core/host.dart';
+import 'package:hintdot_flutter/src/core/process_exit.dart';
 
 /// A clock the test moves by hand.
 final class FakeClock implements HintDotClock {
@@ -83,7 +84,10 @@ HintDotClient testClient(TempDir temp, FakeClock clock, FakeTransport transport,
         String version = '1.0.0',
         String build = '10',
         bool reportErrors = true,
-        String? dataDirectory}) =>
+        String? dataDirectory,
+        int processId = 0,
+        List<ProcessExit> recentExits = const [],
+        void Function(bool on, String markPath)? watchHangs}) =>
     HintDotClient(
       HintDotConfig(
         apiKey: 'key',
@@ -104,5 +108,8 @@ HintDotClient testClient(TempDir temp, FakeClock clock, FakeTransport transport,
         log: log,
         random: seeded(),
         deviceProps: () => {'device_model': 'Pixel 9', 'device_type': 'mobile'},
+        processId: processId,
+        recentExits: recentExits,
+        watchHangs: watchHangs,
       ),
     );

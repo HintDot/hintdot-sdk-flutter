@@ -119,6 +119,7 @@ final class StateStore {
             'last_activity': HintDotEvent.iso(session.lastActivity),
             'engaged_ms': session.engagedMs,
             'next_seq': session.nextSeq,
+            if (session.processId != 0) 'pid': session.processId,
           },
       };
 
@@ -146,6 +147,7 @@ final class StateStore {
           lastActivity: last,
           engagedMs: _number(session['engaged_ms']),
           nextSeq: _number(session['next_seq']),
+          processId: _number(session['pid']),
         );
       }
     }

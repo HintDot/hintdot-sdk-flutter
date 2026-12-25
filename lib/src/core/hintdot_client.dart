@@ -8,9 +8,11 @@ import 'error_filter.dart';
 import 'event_queue.dart';
 import 'event_rules.dart';
 import 'feedback.dart';
+import 'hang_mark.dart';
 import 'hintdot_config.dart';
 import 'hintdot_event.dart';
 import 'host.dart';
+import 'process_exit.dart';
 import 'session_tracker.dart';
 import 'stack_frame.dart';
 import 'stack_parser.dart';
@@ -44,6 +46,7 @@ final class HintDotClient {
     }
     directory = [_host.dataDirectory, 'hintdot', keyHash(_config.apiKey)].join(Platform.pathSeparator);
     _store = StateStore(directory, _log);
+    _hangMark = HangMark(directory);
     queue = EventQueue('$directory${Platform.pathSeparator}queue', _host.clock, _log, _host.random);
     var endpoint = _config.endpoint;
     while (endpoint.endsWith('/')) {
@@ -87,6 +90,19 @@ final class HintDotClient {
   /// The event that opens a screen (`SdkEventNames.SCREEN_VIEW`).
   static const screenViewEvent = 'screen_view';
 
+  /// The event of a freeze the app came back from, with `duration_ms`.
+  static const freezeEvent = 'freeze';
+
+  /// How long a freeze the app came back from must have lasted to be reported.
+  static const freezeFrom = Duration(seconds: 2);
+
+  /// The longest gap between two checks of the freeze watch that still proves the process was running. Over it the
+  /// process may have been suspended, and the silence says nothing.
+  static const maxCheckGap = Duration(milliseconds: 1500);
+
+  /// The most [freezeEvent] events a session sends. Further freezes are not reported.
+  static const maxFreezesPerSession = 20;
+
   /// The most calls a launch in the background keeps until the app first comes to the front. Later
   /// ones are dropped with one warning.
   static const maxHeld = 1000;
@@ -100,6 +116,9 @@ final class HintDotClient {
   bool _beforeFrontWarned = false;
   bool _waitingForFront = false;
   late final StateStore _store;
+  late final HangMark _hangMark;
+  bool _watching = false;
+  int _freezes = 0;
   late final Dispatcher _dispatcher;
   late final StackParser _parser;
 
@@ -133,7 +152,8 @@ final class HintDotClient {
 
   /// Loads the stored state and, unless the user opted out, said no, or has not answered in full
   /// mode, ends a session the previous run left
-  /// open (`reason: recovered`, `cause: unknown`: the OS kills a backgrounded app without a word)
+  /// open (`reason: recovered`, with the `cause` the system's record or the freeze watch gives,
+  /// `unknown` without either: the OS kills a backgrounded app without a word)
   /// and starts a new one, with `first_launch` on an install's first. [active] is whether the app is
   /// in the front now: when it is not, all of that waits for the first [setActive] with `true`.
   /// Idempotent.
@@ -148,9 +168,31 @@ final class HintDotClient {
     }
     if (!_collecting) {
       queue.clear();
+      _hangMark.clear();
       return;
     }
     _begin(_host.clock.utcNow);
+    _syncWatch();
+  }
+
+  /// The app did not answer for [duration] from [since] (UTC) and answers again. [checkGap] is the longest the watch
+  /// itself did not run meanwhile. Queues a [freezeEvent] for a freeze of [freezeFrom] or more, at most
+  /// [maxFreezesPerSession] a session. Ignored when the process was suspended ([maxCheckGap]), when the silence timed the
+  /// session out or began before it, and while nothing is collected.
+  void freeze(DateTime since, Duration duration, Duration checkGap) {
+    final current = _tracker.current;
+    if (!_open ||
+        !_collecting ||
+        current == null ||
+        duration < freezeFrom ||
+        duration >= SessionTracker.timeout ||
+        checkGap > maxCheckGap ||
+        since.isBefore(current.startedAt) ||
+        _freezes >= maxFreezesPerSession) {
+      return;
+    }
+    _freezes++;
+    _emit(freezeEvent, {'duration_ms': duration.inMilliseconds}, since, current.id, _tracker.nextSeq());
   }
 
   /// Queues a custom event. Dropped with a warning when it breaks the server's rules, silently while
@@ -349,6 +391,7 @@ final class HintDotClient {
         ..version = _state.version
         ..build = _state.build;
       _store.save(_state);
+      _syncWatch();
       return;
     }
     /* Nothing was collected before the answer or after a "no": the install and its first session start now. */
@@ -364,6 +407,7 @@ final class HintDotClient {
       _save();
     }
     _begin(now);
+    _syncWatch();
   }
 
   /// The user's "do not count me", for an app's settings or privacy screen rather than the consent
@@ -386,6 +430,7 @@ final class HintDotClient {
         ..version = _state.version
         ..build = _state.build;
       _store.save(_state);
+      _syncWatch();
       return;
     }
     _state.optedOut = false;
@@ -393,6 +438,7 @@ final class HintDotClient {
     if (_collecting) {
       _begin(_host.clock.utcNow);
     }
+    _syncWatch();
   }
 
   /// The app went to the background (`false`) or came back (`true`). Going away queues a
@@ -418,9 +464,11 @@ final class HintDotClient {
     if (_waitingForFront) {
       if (active) {
         _begin(now);
+        _syncWatch();
       }
       return;
     }
+    _syncWatch();
     if (active && _tracker.current == null) {
       _startSession(now);
       _dispatcher.flush();
@@ -479,6 +527,7 @@ final class HintDotClient {
       return;
     }
     _closed = true;
+    _syncWatch();
     if (_tracker.current != null) {
       final now = _host.clock.utcNow;
       final quietSince = _tracker.advance(now);
@@ -509,6 +558,28 @@ final class HintDotClient {
 
   bool get _open => _started && !_closed;
 
+  /* The watch runs while the app is in front and collects. Off, it deletes its mark. */
+  void _syncWatch() {
+    final on = _open && _collecting && _tracker.active && !_waitingForFront;
+    if (on != _watching) {
+      _watching = on;
+      _host.watchHangs?.call(on, _hangMark.path);
+    }
+  }
+
+  /* The session the last run left open, with what the system and the freeze watch say of its end. */
+  Map<String, Object?> _recoveredEndProps(SessionSnapshot left) {
+    final stalled = _hangMark.stalledSince(left);
+    final cause = ExitCause.of(ProcessExit.find(_host.recentExits, left), stalled: stalled != null);
+    return {
+      ..._sessionEndProps(left, left.lastActivity, 'recovered'),
+      'cause': cause.cause,
+      if (cause.anr) 'anr': true,
+      if (cause.foreground case final foreground?) 'foreground': foreground,
+      if (stalled != null && cause.cause == 'hang') 'stalled_at': HintDotEvent.iso(stalled),
+    };
+  }
+
   /* The launch's start, deferred while the app is in the background (see the class doc). */
   void _begin(DateTime now) {
     if (!_tracker.active) {
@@ -519,10 +590,10 @@ final class HintDotClient {
     final left = _state.session;
     if (left != null) {
       /* Killed in the background or crashed: the session ends where it was last saved. */
-      final props = _sessionEndProps(left, left.lastActivity, 'recovered')..['cause'] = 'unknown';
-      _emit('session_end', props, left.lastActivity, left.id, left.nextSeq, screen: '');
+      _emit('session_end', _recoveredEndProps(left), left.lastActivity, left.id, left.nextSeq, screen: '');
       _state.session = null;
     }
+    _hangMark.clear();
     _startSession(now);
     final version = _state.version;
     final build = _state.build;
@@ -597,6 +668,7 @@ final class HintDotClient {
   void _startSession(DateTime now) {
     _tracker.begin(UuidV7.create(now, _host.random), now);
     _errors.reset();
+    _freezes = 0;
     Map<String, Object?> device;
     try {
       device = Map.of(_host.deviceProps());
@@ -702,7 +774,7 @@ final class HintDotClient {
   }
 
   void _saveSession(DateTime now) {
-    _state.session = _tracker.current;
+    _state.session = _tracker.current?..processId = _host.processId;
     _save();
     _lastSave = now;
   }

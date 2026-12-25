@@ -1,5 +1,7 @@
 import 'dart:math';
 
+import 'process_exit.dart';
+
 /// The device clock. All times are UTC.
 abstract interface class HintDotClock {
   /// The current device time, UTC.
@@ -63,6 +65,9 @@ final class HintDotHost {
     this.log = const NullLog(),
     Random? random,
     Map<String, Object?> Function()? deviceProps,
+    this.processId = 0,
+    this.recentExits = const [],
+    this.watchHangs,
   })  : random = random ?? Random.secure(),
         deviceProps = deviceProps ?? _noProps;
 
@@ -84,6 +89,16 @@ final class HintDotHost {
   /// The device properties for `session_start` (`os_version`, `device_model` …), read once per
   /// session. May throw: the SDK logs it and sends none.
   final Map<String, Object?> Function() deviceProps;
+
+  /// This run's process id. 0 when not known.
+  final int processId;
+
+  /// The system's records of how recent runs of the app ended. Empty where it keeps none (iOS, Android 10).
+  final List<ProcessExit> recentExits;
+
+  /// Starts or stops the watch that calls the client's `freeze` and keeps the mark of a frozen app at the given
+  /// path. Null when nothing watches (a debug build, where a breakpoint stops the app on purpose).
+  final void Function(bool on, String markPath)? watchHangs;
 
   static Map<String, Object?> _noProps() => const {};
 }

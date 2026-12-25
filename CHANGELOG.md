@@ -1,5 +1,10 @@
 ## Unreleased
 
+* **Why Android closed the app:** on Android 11 and later the next launch reads the system's own reason. A session the
+  app never closed now tells an "app not responding" (ANR), a crash, a lack of memory and a user who closed the app
+  apart. No permission is needed, and no thread dump leaves the device.
+* **Freezes:** a freeze of 2 seconds or more the app came back from is reported with its length, on Android 11 and later
+  and on iOS, and a session closed while the app was frozen says so. Not in a debug build.
 * **Apple's privacy manifest is filled in:** `PrivacyInfo.xcprivacy` declares an install id, product interaction, crash
   and other diagnostic data, for analytics, linked to the user and not used for tracking. User feedback is not in it:
   an app that calls `sendFeedback` declares its text in its own manifest.

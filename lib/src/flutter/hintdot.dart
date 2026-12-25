@@ -13,6 +13,7 @@ import '../core/state_store.dart';
 import 'device_facts.dart';
 import 'hintdot_navigator_observer.dart';
 import 'http_transport.dart';
+import 'native_hang_watch.dart';
 
 /// The SDK's entry point.
 ///
@@ -31,6 +32,7 @@ abstract final class HintDot {
   static final List<void Function(HintDotClient)> _pending = [];
   static Timer? _timer;
   static _Lifecycle? _lifecycle;
+  static NativeHangWatch? _hangs;
   static HintDotLog _log = const _DebugLog();
 
   /// True once [init] has started the SDK.
@@ -104,6 +106,8 @@ abstract final class HintDot {
       inAppIncludes: inAppIncludes,
       inAppExcludes: inAppExcludes,
     );
+    /* A breakpoint stops a debug build on purpose. */
+    final hangs = kDebugMode ? null : NativeHangWatch(DeviceFacts.channel, _log);
     final client = HintDotClient(
       config,
       HintDotHost(
@@ -111,11 +115,16 @@ abstract final class HintDot {
         dataDirectory: facts.dataDirectory,
         log: _log,
         deviceProps: facts.sessionProps,
+        processId: facts.processId,
+        recentExits: facts.recentExits,
+        watchHangs: hangs?.run,
       ),
     );
     /* Read and observed in one synchronous step, so no lifecycle change falls between the two. */
     client.start(active: WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed);
     _client = client;
+    hangs?.listen(client);
+    _hangs = hangs;
     _hookErrors(client);
     _hookDebugPrint(client);
     _lifecycle = _Lifecycle(client);
@@ -253,6 +262,8 @@ abstract final class HintDot {
     _lifecycle = null;
     _client?.quit();
     _client = null;
+    _hangs?.close();
+    _hangs = null;
     _initStarted = false;
     _pending.clear();
   }
