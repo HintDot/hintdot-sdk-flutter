@@ -67,6 +67,12 @@ final class Dispatcher {
   bool _flushRequested = false;
   bool _closed = false;
 
+  /* The running backoff follows a request without an answer (status 0), not a pause the server asked for. */
+  bool _unanswered = false;
+
+  /* The app came back to the front while the request on the wire was waiting for its answer. */
+  bool _resumedInFlight = false;
+
   /* Events held in memory only (hold), oldest first. Each goes in a request of its own, before the queue. */
   final List<String> _held = [];
 
@@ -140,6 +146,21 @@ final class Dispatcher {
     _flushRequested = true;
   }
 
+  /// The app came back to the front. A backoff after a request without an answer ends: the system suspends an app
+  /// before it reads the answer, and on waking the request times out. A request still on the wire finishes, and
+  /// without an answer the next one goes at once. The failures stay counted, so without a network the one attempt
+  /// made is followed by the backoff that was due. A pause the server asked for (408, 429, 5xx) stays.
+  void resume() {
+    if (_inFlight) {
+      _resumedInFlight = true;
+    } else if (_unanswered) {
+      _backoffUntil = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    } else {
+      return;
+    }
+    _flushRequested = true;
+  }
+
   /// Starts no request from now on: the app is closing and the queue waits for the next launch. A
   /// request already on the wire finishes and its answer is applied.
   void close() {
@@ -149,6 +170,7 @@ final class Dispatcher {
   /// Forgets the backoff and a pending [flush]: the queue was cleared. Events held in memory stay.
   void reset() {
     _failures = 0;
+    _unanswered = false;
     _backoffUntil = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
     _flushRequested = false;
   }
@@ -209,6 +231,9 @@ final class Dispatcher {
   void _onAnswer(QueuedFile file, HttpResult result, {required bool held}) {
     final decision = SendPolicy.decide(result, _failures + 1, _random);
     final now = _clock.utcNow;
+    final resumed = _resumedInFlight;
+    _resumedInFlight = false;
+    _unanswered = result.status == 0;
     switch (decision.action) {
       case SendAction.delete:
         final data = _answerData(result.body);
@@ -247,6 +272,11 @@ final class Dispatcher {
         _stopped = true;
         return;
       case SendAction.retry:
+        if (resumed && _unanswered) {
+          /* Sent before the app was suspended: no word on the network now. */
+          _flushRequested = true;
+          return;
+        }
         _failures++;
         _backoffUntil = now.add(decision.delay);
         return;

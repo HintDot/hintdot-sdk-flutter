@@ -444,11 +444,16 @@ final class HintDotClient {
   /// The app went to the background (`false`) or came back (`true`). Going away queues a
   /// `heartbeat` with `focused: false`, saves the session and the queue and sends at once, because
   /// the OS may kill a backgrounded app without a word. Coming back after 30 minutes ends the old
-  /// session and starts a new one. The first `true` after a launch in the background opens the
+  /// session and starts a new one, and what waits is sent on a new connection without the rest of a pause after a
+  /// request that got no answer. The first `true` after a launch in the background opens the
   /// launch's first session. Completes when that send is answered.
   Future<void> setActive(bool active) async {
     if (!_open) {
       return;
+    }
+    if (active && !_tracker.active) {
+      _host.transport.renew();
+      _dispatcher.resume();
     }
     final now = _host.clock.utcNow;
     if (!_collecting) {

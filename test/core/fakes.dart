@@ -38,6 +38,9 @@ final class FakeTransport implements HintDotTransport {
   /// While set and not completed, every request waits for it before it is answered.
   Completer<void>? hold;
 
+  /// The request on the wire, or the next one, gets no answer. Cleared by it.
+  bool failNext = false;
+
   @override
   Future<HttpResult> post(String url, String body) async {
     bodies.add(jsonDecode(body) as Map<String, Object?>);
@@ -45,8 +48,15 @@ final class FakeTransport implements HintDotTransport {
     if (gate != null) {
       await gate.future;
     }
+    if (failNext) {
+      failNext = false;
+      return const HttpResult(0);
+    }
     return HttpResult(status, retryAfter, answer);
   }
+
+  @override
+  void renew() {}
 
   /// Every event sent so far, in order.
   List<Map<String, Object?>> get events =>

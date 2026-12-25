@@ -52,6 +52,10 @@ final class HttpResult {
 abstract interface class HintDotTransport {
   /// Posts [body] (JSON) to [url].
   Future<HttpResult> post(String url, String body);
+
+  /// The next [post] opens a connection of its own: the system may have closed the kept ones while the app was
+  /// suspended. A request on the wire is left to finish.
+  void renew();
 }
 
 /// What the SDK needs from its surroundings: the Flutter layer passes the device's, tests pass
