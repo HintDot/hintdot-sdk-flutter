@@ -1,5 +1,8 @@
 ## Unreleased
 
+* **Apple's privacy manifest is filled in:** `PrivacyInfo.xcprivacy` declares an install id, product interaction, crash
+  and other diagnostic data, for analytics, linked to the user and not used for tracking. User feedback is not in it:
+  an app that calls `sendFeedback` declares its text in its own manifest.
 * **An idea category for feedback:** `HintDotFeedbackCategory.idea` beside `bug` and `other`.
 * **The app's data deleted on HintDot starts the install again:** the SDK keeps the data epoch each answer names and
   sends it with every batch. A batch the server refuses as made for deleted data (HTTP 409, `DATA_EPOCH_CHANGED`)
