@@ -79,6 +79,7 @@ flutter analyze
 
 The Android part compiles with `flutter build apk --debug` in `example/`. The iOS part needs a Mac
 (`flutter build ios --debug --no-codesign`). CI builds both.
+The example builds for iOS with Swift Package Manager, Flutter's default, not with CocoaPods. The plugin itself supports both.
 
 ## Contributing and security
 
