@@ -1,4 +1,4 @@
-## Unreleased
+## 0.1.0-rc.6
 
 * **Why Android closed the app:** on Android 11 and later the next launch reads the system's own reason. A session the
   app never closed now tells an "app not responding" (ANR), a crash, a lack of memory and a user who closed the app
