@@ -1,4 +1,5 @@
 import 'dart:collection';
+import 'dart:convert';
 import 'dart:io';
 
 import 'anonymous_id.dart';
@@ -7,9 +8,11 @@ import 'error_filter.dart';
 import 'event_queue.dart';
 import 'event_rules.dart';
 import 'feedback.dart';
+import 'hang_mark.dart';
 import 'hintdot_config.dart';
 import 'hintdot_event.dart';
 import 'host.dart';
+import 'process_exit.dart';
 import 'session_tracker.dart';
 import 'stack_frame.dart';
 import 'stack_parser.dart';
@@ -43,6 +46,7 @@ final class HintDotClient {
     }
     directory = [_host.dataDirectory, 'hintdot', keyHash(_config.apiKey)].join(Platform.pathSeparator);
     _store = StateStore(directory, _log);
+    _hangMark = HangMark(directory);
     queue = EventQueue('$directory${Platform.pathSeparator}queue', _host.clock, _log, _host.random);
     var endpoint = _config.endpoint;
     while (endpoint.endsWith('/')) {
@@ -59,6 +63,9 @@ final class HintDotClient {
         apiKey: _config.apiKey,
         sdk: _config.sdk,
         interval: _config.debug ? debugSendInterval : sendInterval,
+        dataEpoch: _onDataEpoch,
+        dataEpochChanged: _onDataEpochChanged,
+        knownDataEpoch: () => _collecting ? _state.dataEpoch : null,
       ),
     );
     _parser = StackParser(inAppIncludes: _config.inAppIncludes, inAppExcludes: _config.inAppExcludes);
@@ -83,6 +90,19 @@ final class HintDotClient {
   /// The event that opens a screen (`SdkEventNames.SCREEN_VIEW`).
   static const screenViewEvent = 'screen_view';
 
+  /// The event of a freeze the app came back from, with `duration_ms`.
+  static const freezeEvent = 'freeze';
+
+  /// How long a freeze the app came back from must have lasted to be reported.
+  static const freezeFrom = Duration(seconds: 2);
+
+  /// The longest gap between two checks of the freeze watch that still proves the process was running. Over it the
+  /// process may have been suspended, and the silence says nothing.
+  static const maxCheckGap = Duration(milliseconds: 1500);
+
+  /// The most [freezeEvent] events a session sends. Further freezes are not reported.
+  static const maxFreezesPerSession = 20;
+
   /// The most calls a launch in the background keeps until the app first comes to the front. Later
   /// ones are dropped with one warning.
   static const maxHeld = 1000;
@@ -96,6 +116,9 @@ final class HintDotClient {
   bool _beforeFrontWarned = false;
   bool _waitingForFront = false;
   late final StateStore _store;
+  late final HangMark _hangMark;
+  bool _watching = false;
+  int _freezes = 0;
   late final Dispatcher _dispatcher;
   late final StackParser _parser;
 
@@ -129,7 +152,8 @@ final class HintDotClient {
 
   /// Loads the stored state and, unless the user opted out, said no, or has not answered in full
   /// mode, ends a session the previous run left
-  /// open (`reason: recovered`, `cause: unknown`: the OS kills a backgrounded app without a word)
+  /// open (`reason: recovered`, with the `cause` the system's record or the freeze watch gives,
+  /// `unknown` without either: the OS kills a backgrounded app without a word)
   /// and starts a new one, with `first_launch` on an install's first. [active] is whether the app is
   /// in the front now: when it is not, all of that waits for the first [setActive] with `true`.
   /// Idempotent.
@@ -144,9 +168,31 @@ final class HintDotClient {
     }
     if (!_collecting) {
       queue.clear();
+      _hangMark.clear();
       return;
     }
     _begin(_host.clock.utcNow);
+    _syncWatch();
+  }
+
+  /// The app did not answer for [duration] from [since] (UTC) and answers again. [checkGap] is the longest the watch
+  /// itself did not run meanwhile. Queues a [freezeEvent] for a freeze of [freezeFrom] or more, at most
+  /// [maxFreezesPerSession] a session. Ignored when the process was suspended ([maxCheckGap]), when the silence timed the
+  /// session out or began before it, and while nothing is collected.
+  void freeze(DateTime since, Duration duration, Duration checkGap) {
+    final current = _tracker.current;
+    if (!_open ||
+        !_collecting ||
+        current == null ||
+        duration < freezeFrom ||
+        duration >= SessionTracker.timeout ||
+        checkGap > maxCheckGap ||
+        since.isBefore(current.startedAt) ||
+        _freezes >= maxFreezesPerSession) {
+      return;
+    }
+    _freezes++;
+    _emit(freezeEvent, {'duration_ms': duration.inMilliseconds}, since, current.id, _tracker.nextSeq());
   }
 
   /// Queues a custom event. Dropped with a warning when it breaks the server's rules, silently while
@@ -345,6 +391,7 @@ final class HintDotClient {
         ..version = _state.version
         ..build = _state.build;
       _store.save(_state);
+      _syncWatch();
       return;
     }
     /* Nothing was collected before the answer or after a "no": the install and its first session start now. */
@@ -360,6 +407,7 @@ final class HintDotClient {
       _save();
     }
     _begin(now);
+    _syncWatch();
   }
 
   /// The user's "do not count me", for an app's settings or privacy screen rather than the consent
@@ -382,6 +430,7 @@ final class HintDotClient {
         ..version = _state.version
         ..build = _state.build;
       _store.save(_state);
+      _syncWatch();
       return;
     }
     _state.optedOut = false;
@@ -389,16 +438,22 @@ final class HintDotClient {
     if (_collecting) {
       _begin(_host.clock.utcNow);
     }
+    _syncWatch();
   }
 
   /// The app went to the background (`false`) or came back (`true`). Going away queues a
   /// `heartbeat` with `focused: false`, saves the session and the queue and sends at once, because
   /// the OS may kill a backgrounded app without a word. Coming back after 30 minutes ends the old
-  /// session and starts a new one. The first `true` after a launch in the background opens the
+  /// session and starts a new one, and what waits is sent on a new connection without the rest of a pause after a
+  /// request that got no answer. The first `true` after a launch in the background opens the
   /// launch's first session. Completes when that send is answered.
   Future<void> setActive(bool active) async {
     if (!_open) {
       return;
+    }
+    if (active && !_tracker.active) {
+      _host.transport.renew();
+      _dispatcher.resume();
     }
     final now = _host.clock.utcNow;
     if (!_collecting) {
@@ -414,9 +469,11 @@ final class HintDotClient {
     if (_waitingForFront) {
       if (active) {
         _begin(now);
+        _syncWatch();
       }
       return;
     }
+    _syncWatch();
     if (active && _tracker.current == null) {
       _startSession(now);
       _dispatcher.flush();
@@ -451,6 +508,10 @@ final class HintDotClient {
     if (quietSince != null) {
       _endSession('timeout', quietSince);
     }
+    /* In use with no session open: the app's data was deleted on the server and its session went with it. */
+    if (_tracker.active && _tracker.current == null && !_waitingForFront) {
+      _startSession(now);
+    }
     if (_tracker.current != null && now.difference(_lastSave) >= saveInterval) {
       _saveSession(now);
     }
@@ -471,6 +532,7 @@ final class HintDotClient {
       return;
     }
     _closed = true;
+    _syncWatch();
     if (_tracker.current != null) {
       final now = _host.clock.utcNow;
       final quietSince = _tracker.advance(now);
@@ -501,6 +563,28 @@ final class HintDotClient {
 
   bool get _open => _started && !_closed;
 
+  /* The watch runs while the app is in front and collects. Off, it deletes its mark. */
+  void _syncWatch() {
+    final on = _open && _collecting && _tracker.active && !_waitingForFront;
+    if (on != _watching) {
+      _watching = on;
+      _host.watchHangs?.call(on, _hangMark.path);
+    }
+  }
+
+  /* The session the last run left open, with what the system and the freeze watch say of its end. */
+  Map<String, Object?> _recoveredEndProps(SessionSnapshot left) {
+    final stalled = _hangMark.stalledSince(left);
+    final cause = ExitCause.of(ProcessExit.find(_host.recentExits, left), stalled: stalled != null);
+    return {
+      ..._sessionEndProps(left, left.lastActivity, 'recovered'),
+      'cause': cause.cause,
+      if (cause.anr) 'anr': true,
+      if (cause.foreground case final foreground?) 'foreground': foreground,
+      if (stalled != null && cause.cause == 'hang') 'stalled_at': HintDotEvent.iso(stalled),
+    };
+  }
+
   /* The launch's start, deferred while the app is in the background (see the class doc). */
   void _begin(DateTime now) {
     if (!_tracker.active) {
@@ -511,15 +595,11 @@ final class HintDotClient {
     final left = _state.session;
     if (left != null) {
       /* Killed in the background or crashed: the session ends where it was last saved. */
-      final props = _sessionEndProps(left, left.lastActivity, 'recovered')..['cause'] = 'unknown';
-      _emit('session_end', props, left.lastActivity, left.id, left.nextSeq, screen: '');
+      _emit('session_end', _recoveredEndProps(left), left.lastActivity, left.id, left.nextSeq, screen: '');
       _state.session = null;
     }
+    _hangMark.clear();
     _startSession(now);
-    if (_state.installId != null && !_state.firstLaunchSent) {
-      _trackLocked('first_launch', {}, now);
-      _state.firstLaunchSent = true;
-    }
     final version = _state.version;
     final build = _state.build;
     if (version != null && (version != _config.appVersion || (build ?? '') != _config.appBuild)) {
@@ -593,6 +673,7 @@ final class HintDotClient {
   void _startSession(DateTime now) {
     _tracker.begin(UuidV7.create(now, _host.random), now);
     _errors.reset();
+    _freezes = 0;
     Map<String, Object?> device;
     try {
       device = Map.of(_host.deviceProps());
@@ -615,6 +696,76 @@ final class HintDotClient {
       _screenEngagedAt = 0;
       _emit(screenViewEvent, {}, now, current.id, _tracker.nextSeq());
     }
+    /*
+     * At the install's first session, or its first since the app's data was deleted (_onDataEpoch). Marked sent only
+     * after the session is stored: a kill between the two sends it again in session 2, never loses it.
+     */
+    if (_state.installId != null && !_state.firstLaunchSent) {
+      _emit('first_launch', {}, now, current.id, _tracker.nextSeq());
+      _state.firstLaunchSent = true;
+      _save();
+    }
+  }
+
+  /*
+   * The server named the app's data epoch. Another than the kept one means the app's data was deleted there, so what
+   * the device keeps because the server had it goes: the session count, the first_launch mark and the open session,
+   * whose session_start is gone (no session_end, it would be a row with no start). The next session starts at the next
+   * tick, event or return to the front, as the install's first. The install id, consent and version stay. The first
+   * epoch an install learns is only kept: whether a deletion came before cannot be told. Not collecting, nothing is
+   * kept: the answer was to a message sent without consent, or came after a "no" or an opt-out.
+   */
+  void _onDataEpoch(int epoch) {
+    if (!_open || !_collecting || _state.dataEpoch == epoch) {
+      return;
+    }
+    if (_state.dataEpoch != null) {
+      _startAgain();
+    }
+    _state.dataEpoch = epoch;
+    _save();
+  }
+
+  /*
+   * The server refused a batch made for the kept data epoch (409 DATA_EPOCH_CHANGED), as the app's data was deleted
+   * there, and [refused] holds its lines. Everything queued was made for that data too, so it goes, and the install
+   * starts again from the new epoch. The users' messages stay, those of the refused batch first: one may have been
+   * written offline after the deletion, and the server, judging each by its time, drops the others. A batch built
+   * before the new epoch was kept is refused too: its messages are queued again and nothing else changes.
+   */
+  void _onDataEpochChanged(int epoch, List<String> refused) {
+    if (!_open || !_collecting) {
+      return;
+    }
+    if (_state.dataEpoch == epoch) {
+      for (final line in refused.where(_isMessage)) {
+        queue.append(line, essential: true);
+      }
+      return;
+    }
+    _startAgain();
+    queue.clearKeeping(_isMessage, refused);
+    _state.dataEpoch = epoch;
+    _save();
+  }
+
+  /* True for a queued line of a user's message ([FeedbackRules.eventName]). */
+  static bool _isMessage(String line) {
+    try {
+      final parsed = jsonDecode(line);
+      return parsed is Map && parsed['name'] == FeedbackRules.eventName;
+    } on FormatException {
+      return false;
+    }
+  }
+
+  /* What the device keeps because the server had it goes, as _onDataEpoch says. */
+  void _startAgain() {
+    _state
+      ..firstLaunchSent = false
+      ..sessionCount = 0
+      ..session = null;
+    _tracker.end();
   }
 
   void _endSession(String reason, DateTime at) {
@@ -628,7 +779,7 @@ final class HintDotClient {
   }
 
   void _saveSession(DateTime now) {
-    _state.session = _tracker.current;
+    _state.session = _tracker.current?..processId = _host.processId;
     _save();
     _lastSave = now;
   }

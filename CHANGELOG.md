@@ -1,3 +1,23 @@
+## 0.1.0-rc.6
+
+* **Why Android closed the app:** on Android 11 and later the next launch reads the system's own reason. A session the
+  app never closed now tells an "app not responding" (ANR), a crash, a lack of memory and a user who closed the app
+  apart. No permission is needed, and no thread dump leaves the device.
+* **Events go at once when the app comes back:** after a time in the background the first ones could wait for about 30
+  seconds. A pause the server asked for still holds.
+* **Freezes:** a freeze of 2 seconds or more the app came back from is reported with its length, on Android 11 and later
+  and on iOS, and a session closed while the app was frozen says so. Not in a debug build.
+* **Apple's privacy manifest is filled in:** `PrivacyInfo.xcprivacy` declares an install id, product interaction, crash
+  and other diagnostic data, for analytics, linked to the user and not used for tracking. User feedback is not in it:
+  an app that calls `sendFeedback` declares its text in its own manifest.
+* **An idea category for feedback:** `HintDotFeedbackCategory.idea` beside `bug` and `other`.
+* **The app's data deleted on HintDot starts the install again:** the SDK keeps the data epoch each answer names and
+  sends it with every batch. A batch the server refuses as made for deleted data (HTTP 409, `DATA_EPOCH_CHANGED`)
+  drops what was queued but the users' feedback messages, which go again (one written offline after the deletion is
+  kept), ends the open session without a `session_end` and starts a new one at the next tick, event or return to the
+  front, with `session_start`, `session_num` 1 and `first_launch`, under the same install id. Retention and the
+  first-session funnel see the user again without a restart of the app.
+
 ## 0.1.0-rc.5
 
 * **`app_update` says what changed:** a new property `changed` with the value `version` (a new version number) or `rebuild` (a new build of the same version).

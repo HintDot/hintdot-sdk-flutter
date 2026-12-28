@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hintdot_flutter/src/core/dispatcher.dart';
 import 'package:hintdot_flutter/src/core/event_queue.dart';
+import 'package:hintdot_flutter/src/core/hintdot_client.dart';
 import 'package:hintdot_flutter/src/core/host.dart';
 import 'package:hintdot_flutter/src/core/send_policy.dart';
 import 'package:hintdot_flutter/src/core/uuid_v7.dart';
@@ -610,5 +611,113 @@ void main() {
           ['e0', 'e1', 'e2', 'e3']);
       expect(q.count(), 0);
     });
+  });
+
+  /* Scenario N17. */
+  group('back to the front', () {
+    late TempDir temp;
+    late FakeClock clock;
+    late FakeTransport transport;
+    late HintDotClient c;
+
+    setUp(() async {
+      temp = TempDir();
+      clock = FakeClock();
+      transport = FakeTransport();
+      c = testClient(temp, clock, transport, MemoryLog())..start();
+      c.flush();
+      await c.tick();
+      transport.bodies.clear();
+    });
+    tearDown(() => temp.dispose());
+
+    /* Leaves the app with the request of the leaving on the wire: the system suspends the app before the answer. */
+    Future<void> leave() {
+      transport.hold = Completer<void>();
+      return c.setActive(false);
+    }
+
+    void answer(int status) {
+      transport.status = status;
+      transport.hold!.complete();
+      transport.hold = null;
+    }
+
+    List<Object?> ids() => [for (final e in transport.events) e['event_id']];
+
+    test('an answer lost while the app was suspended does not hold the events back', () async {
+      final leaving = leave();
+      clock.advance(const Duration(minutes: 2));
+      answer(0);
+      await leaving;
+      transport.status = 200;
+      transport.bodies.clear();
+
+      await c.setActive(true);
+      await c.tick();
+      await c.tick();
+      expect([for (final e in transport.events) (e['props'] as Map)['focused']], [false, true]);
+      expect(c.queue.count(), 0);
+    });
+
+    test('a request still on the wire at the return finishes, and without an answer the next goes at once', () async {
+      final leaving = leave();
+      clock.advance(const Duration(minutes: 2));
+      await c.setActive(true);
+      await c.tick();
+      expect(transport.bodies, hasLength(1), reason: 'one request at a time');
+
+      final sent = ids().single;
+      final gate = transport.hold!;
+      transport.hold = null;
+      transport.failNext = true;
+      gate.complete();
+      await leaving;
+      await c.tick();
+      expect(ids().where((id) => id == sent), hasLength(2), reason: 'the same event again, by its id');
+      expect(c.queue.count(), 0);
+    });
+
+    test('without a network one attempt is made, then the pause runs as before', () async {
+      final leaving = leave();
+      clock.advance(const Duration(minutes: 2));
+      answer(0);
+      await leaving;
+      transport.bodies.clear();
+
+      await c.setActive(true);
+      await c.tick();
+      expect(transport.bodies, hasLength(1), reason: 'the attempt of the return');
+      clock.advance(const Duration(seconds: 20));
+      await c.tick();
+      expect(transport.bodies, hasLength(1), reason: 'the pause runs');
+
+      transport.status = 200;
+      clock.advance(const Duration(minutes: 2));
+      /* The batch of the leaving, of the return and the heartbeat due by now. */
+      for (var i = 0; i < 3; i++) {
+        await c.tick();
+      }
+      expect(c.queue.count(), 0, reason: 'the network is back');
+    });
+
+    for (final status in [408, 429, 503]) {
+      test('the pause after a $status stays', () async {
+        transport.retryAfter = const Duration(minutes: 5);
+        final leaving = leave();
+        answer(status);
+        await leaving;
+        transport.status = 200;
+        transport.bodies.clear();
+
+        clock.advance(const Duration(minutes: 2));
+        await c.setActive(true);
+        await c.tick();
+        expect(transport.bodies, isEmpty);
+        clock.advance(const Duration(minutes: 3));
+        await c.tick();
+        expect(transport.bodies, hasLength(1));
+      });
+    }
   });
 }

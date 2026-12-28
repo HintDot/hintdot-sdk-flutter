@@ -14,6 +14,9 @@ final class DispatcherSettings {
     required this.apiKey,
     required this.sdk,
     required this.interval,
+    this.dataEpoch,
+    this.dataEpochChanged,
+    this.knownDataEpoch,
   });
 
   /// The ingestion URL, `…/v1/events`.
@@ -27,6 +30,17 @@ final class DispatcherSettings {
 
   /// How often to look for queued batches while nothing else asks for a send.
   final Duration interval;
+
+  /// Told the app's data epoch (`data_epoch`, epoch milliseconds) each accepted batch's answer names. Null: not told.
+  final void Function(int epoch)? dataEpoch;
+
+  /// Told the app's data epoch and the refused batch's lines when the server refused a batch made for another epoch
+  /// (HTTP 409, `DATA_EPOCH_CHANGED`): the app's data was deleted there. The batch is out of the queue by then: the
+  /// listener decides what of it to queue again. Null: not told.
+  final void Function(int epoch, List<String> refused)? dataEpochChanged;
+
+  /// The app's data epoch each batch is made for, read as each envelope is built. Null, or a null answer: none named.
+  final int? Function()? knownDataEpoch;
 }
 
 /// Sends the queue's batches, oldest first and one request at a time, and applies [SendPolicy]
@@ -52,6 +66,12 @@ final class Dispatcher {
   /* Kept across a request in flight and a backoff, so the answer's interval cannot drop it. */
   bool _flushRequested = false;
   bool _closed = false;
+
+  /* The running backoff follows a request without an answer (status 0), not a pause the server asked for. */
+  bool _unanswered = false;
+
+  /* The app came back to the front while the request on the wire was waiting for its answer. */
+  bool _resumedInFlight = false;
 
   /* Events held in memory only (hold), oldest first. Each goes in a request of its own, before the queue. */
   final List<String> _held = [];
@@ -126,6 +146,21 @@ final class Dispatcher {
     _flushRequested = true;
   }
 
+  /// The app came back to the front. A backoff after a request without an answer ends: the system suspends an app
+  /// before it reads the answer, and on waking the request times out. A request still on the wire finishes, and
+  /// without an answer the next one goes at once. The failures stay counted, so without a network the one attempt
+  /// made is followed by the backoff that was due. A pause the server asked for (408, 429, 5xx) stays.
+  void resume() {
+    if (_inFlight) {
+      _resumedInFlight = true;
+    } else if (_unanswered) {
+      _backoffUntil = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    } else {
+      return;
+    }
+    _flushRequested = true;
+  }
+
   /// Starts no request from now on: the app is closing and the queue waits for the next launch. A
   /// request already on the wire finishes and its answer is applied.
   void close() {
@@ -135,24 +170,43 @@ final class Dispatcher {
   /// Forgets the backoff and a pending [flush]: the queue was cleared. Events held in memory stay.
   void reset() {
     _failures = 0;
+    _unanswered = false;
     _backoffUntil = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
     _flushRequested = false;
   }
 
+  /// The app's data epoch a refusal names when the batch was made for another one (409 `DATA_EPOCH_CHANGED`), else null.
+  static int? _changedEpoch(HttpResult result) {
+    final body = result.body;
+    if (result.status != 409 || body == null || body.isEmpty) return null;
+    try {
+      final answer = jsonDecode(body);
+      if (answer is! Map || answer['code'] != 'DATA_EPOCH_CHANGED') return null;
+      final args = answer['args'];
+      final epoch = args is Map ? args['dataEpoch'] : null;
+      return epoch is int ? epoch : null;
+    } on FormatException {
+      return null;
+    }
+  }
+
+  /// The `data` of an accepted batch's answer. Null for a body of another shape: the batch was taken either way.
+  static Map<Object?, Object?>? _answerData(String? body) {
+    if (body == null || body.isEmpty) return null;
+    try {
+      final answer = jsonDecode(body);
+      final data = answer is Map ? answer['data'] : null;
+      return data is Map ? data : null;
+    } on FormatException {
+      return null;
+    }
+  }
+
   /// The events the server stored the batch without, named in its answer as
   /// `refused: [{index, reason, field}]`, index into the batch's events. One warning each, so a rule
-  /// the device does not check (or a newer one) still shows in the console. A body of another shape
-  /// is ignored: the batch was taken either way.
-  void _logRefused(QueuedFile file, String? body) {
-    if (body == null || body.isEmpty) return;
-    Object? answer;
-    try {
-      answer = jsonDecode(body);
-    } on FormatException {
-      return;
-    }
-    final data = answer is Map ? answer['data'] : null;
-    final refused = data is Map ? data['refused'] : null;
+  /// the device does not check (or a newer one) still shows in the console.
+  void _logRefused(QueuedFile file, Map<Object?, Object?>? data) {
+    final refused = data?['refused'];
     if (refused is! List) return;
     for (final entry in refused) {
       if (entry is! Map) continue;
@@ -177,14 +231,28 @@ final class Dispatcher {
   void _onAnswer(QueuedFile file, HttpResult result, {required bool held}) {
     final decision = SendPolicy.decide(result, _failures + 1, _random);
     final now = _clock.utcNow;
+    final resumed = _resumedInFlight;
+    _resumedInFlight = false;
+    _unanswered = result.status == 0;
     switch (decision.action) {
       case SendAction.delete:
-        _logRefused(file, result.body);
+        final data = _answerData(result.body);
+        _logRefused(file, data);
         _remove(file, held: held);
+        final epoch = data?['data_epoch'];
+        if (epoch is int) {
+          _settings.dataEpoch?.call(epoch);
+        }
       case SendAction.drop:
-        _log.warn('The server rejected a batch of ${file.lines.length} event(s) with HTTP '
-            '${result.status}; it was dropped.');
+        final changed = _changedEpoch(result);
+        if (changed == null) {
+          _log.warn('The server rejected a batch of ${file.lines.length} event(s) with HTTP '
+              '${result.status}; it was dropped.');
+        }
         _remove(file, held: held);
+        if (changed != null) {
+          _settings.dataEpochChanged?.call(changed, file.lines);
+        }
       case SendAction.split:
         switch (held ? SplitOutcome.singleEvent : _queue.split(file)) {
           case SplitOutcome.split:
@@ -204,6 +272,11 @@ final class Dispatcher {
         _stopped = true;
         return;
       case SendAction.retry:
+        if (resumed && _unanswered) {
+          /* Sent before the app was suspended: no word on the network now. */
+          _flushRequested = true;
+          return;
+        }
         _failures++;
         _backoffUntil = now.add(decision.delay);
         return;
@@ -235,7 +308,12 @@ final class Dispatcher {
       ..write(',"sent_at":')
       ..write(jsonEncode(HintDotEvent.iso(now)))
       ..write(',"sdk":')
-      ..write(jsonEncode(_settings.sdk))
+      ..write(jsonEncode(_settings.sdk));
+    final epoch = _settings.knownDataEpoch?.call();
+    if (epoch != null) {
+      text.write(',"data_epoch":$epoch');
+    }
+    text
       ..write(',"events":[')
       ..writeAll(file.lines, ',')
       ..write(']}');

@@ -1,8 +1,14 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hintdot_flutter/src/core/hintdot_client.dart';
+import 'package:hintdot_flutter/src/core/hintdot_config.dart';
+import 'package:hintdot_flutter/src/core/host.dart';
 import 'package:hintdot_flutter/src/flutter/http_transport.dart';
+
+import '../core/fakes.dart';
 
 /* Scenarios N8 and N9: the real transport against a local server. */
 void main() {
@@ -76,5 +82,48 @@ void main() {
     final result = await HttpTransport(timeout: const Duration(milliseconds: 300)).post(url, '{}');
     expect(result.status, 0);
     expect(watch.elapsed, lessThan(const Duration(seconds: 2)));
+  });
+
+  /* Scenario N17: a connection the system closed while the app slept takes the request and never answers. */
+  test('back from the background the SDK does not send on a connection from before', () async {
+    final temp = TempDir();
+    addTearDown(temp.dispose);
+    final dead = <Socket>{};
+    final open = <Socket>{};
+    final events = <String>[];
+    final raw = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(raw.close);
+    raw.listen((socket) {
+      open.add(socket);
+      final received = StringBuffer();
+      utf8.decoder.bind(socket).listen((text) {
+        if (dead.contains(socket)) {
+          socket.destroy();
+          return;
+        }
+        received.write(text);
+        if (received.toString().endsWith('0\r\n\r\n')) {
+          events.addAll(RegExp('"focused":(true|false)').allMatches(received.toString()).map((m) => m[1]!));
+          received.clear();
+          socket.write('HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n');
+        }
+      }, onError: (_) {});
+      unawaited(socket.done.then((_) {}, onError: (_) {}));
+    });
+    final client = HintDotClient(
+      HintDotConfig(
+          apiKey: 'key', endpoint: 'http://127.0.0.1:${raw.port}', mode: HintDotMode.anonymous, appVersion: '1.0.0',
+          appBuild: '1', platform: 'ios', sdk: 'flutter/0', engine: 'flutter', engineVersion: '3'),
+      HintDotHost(transport: HttpTransport(), dataDirectory: temp.path),
+    )..start();
+    client.flush();
+    await client.tick();
+    await client.setActive(false);
+    expect(events, ['false'], reason: 'sent on leaving');
+
+    dead.addAll(open);
+    await client.setActive(true);
+    await client.tick();
+    expect(events, ['false', 'true']);
   });
 }

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -55,6 +56,16 @@ void main() {
     expect(props(message), {'level': '4', 'category': 'bug'});
     expect(message, isNot(contains('log')), reason: 'no details unless the user ticks the check');
   });
+
+  /* Scenario P4: each category of the server's list goes as its name. */
+  for (final category in HintDotFeedbackCategory.values) {
+    test('the category ${category.name} goes as given', () async {
+      final c = await collecting();
+      c.sendFeedback('A message', category: category);
+      await c.tick();
+      expect(props(messages().last), {'category': category.name});
+    });
+  }
 
   /* Scenario P1: offline. */
   test('a message waits in the queue on disk while the send fails', () async {
@@ -155,6 +166,7 @@ void main() {
       }
       final queueFolder = Directory('${c.directory}${Platform.pathSeparator}queue');
       final queuedBefore = queueFolder.existsSync() ? queueFolder.listSync().length : 0;
+      transport.answer = '{"success":true,"data":{"accepted":1,"rejected":0,"refused":[],"data_epoch":1765000000000}}';
       c
         ..addLogLine('a log line')
         ..sendFeedback('Crashes on start', category: HintDotFeedbackCategory.bug, props: {'level': 2});
@@ -174,6 +186,10 @@ void main() {
       expect(queueFolder.existsSync() ? queueFolder.listSync().length : 0, queuedBefore, reason: 'never on disk');
       if (how == 'before the answer') {
         expect(Directory(c.directory).existsSync(), isFalse, reason: 'nothing written at all');
+      }
+      final state = File('${c.directory}${Platform.pathSeparator}state.json');
+      if (state.existsSync()) {
+        expect(jsonDecode(state.readAsStringSync()), isNot(contains('data_epoch')), reason: "the answer's epoch is not kept");
       }
     });
   }

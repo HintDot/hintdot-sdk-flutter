@@ -2,10 +2,13 @@ import 'dart:collection';
 
 import 'event_rules.dart';
 
-/// A message's category: a bug report, or any other message.
+/// A message's category: a bug report, an idea for the app, or any other message.
 enum HintDotFeedbackCategory {
   /// A bug report.
   bug,
+
+  /// An idea for the app: a feature, a change, an improvement.
+  idea,
 
   /// Any other message.
   other,

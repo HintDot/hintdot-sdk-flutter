@@ -7,6 +7,7 @@ final class SessionSnapshot {
     required this.lastActivity,
     this.engagedMs = 0,
     this.nextSeq = 0,
+    this.processId = 0,
   });
 
   /// The session id (UUID v7).
@@ -24,9 +25,13 @@ final class SessionSnapshot {
   /// The `seq` of the session's next event.
   int nextSeq;
 
+  /// The process the session was last saved in, to find why it ended. 0 when not known.
+  int processId;
+
   /// A copy, so a stored snapshot does not change with the open session.
   SessionSnapshot copy() => SessionSnapshot(
-      id: id, startedAt: startedAt, lastActivity: lastActivity, engagedMs: engagedMs, nextSeq: nextSeq);
+      id: id, startedAt: startedAt, lastActivity: lastActivity, engagedMs: engagedMs, nextSeq: nextSeq,
+      processId: processId);
 }
 
 /// The timing of one session on a phone: foreground time, the 30-minute timeout in the background

@@ -40,6 +40,10 @@ HintDot.sendFeedback(text, category: HintDotFeedbackCategory.bug, attachDetails:
 (off until ticked): then the app's last log lines go with the message, what `debugPrint` printed and lines handed to
 `HintDot.addLogLine`. Without consent the message is still sent, alone, with no id or session.
 
+On iOS the plugin carries Apple's privacy manifest (`PrivacyInfo.xcprivacy`): an install id, product interaction, crash
+and other diagnostic data, for analytics, linked to the user, not used for tracking. An app that calls `sendFeedback`
+declares the user's text in its own manifest.
+
 ## What it sends
 
 - `session_start` / `session_end` from the app lifecycle: 30 minutes in the background end a
@@ -75,6 +79,7 @@ flutter analyze
 
 The Android part compiles with `flutter build apk --debug` in `example/`. The iOS part needs a Mac
 (`flutter build ios --debug --no-codesign`). CI builds both.
+The example builds for iOS with Swift Package Manager, Flutter's default, not with CocoaPods. The plugin itself supports both.
 
 ## Contributing and security
 
