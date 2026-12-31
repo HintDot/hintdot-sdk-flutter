@@ -1,4 +1,4 @@
-## Unreleased
+## 0.1.0-rc.7
 
 * **How often an error came:** an error thrown again and again is still sent once per session, and HintDot now shows
   how many times it came in each session. The count goes about once a minute, when the app leaves the front and at the session's
