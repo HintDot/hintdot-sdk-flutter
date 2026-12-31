@@ -590,6 +590,108 @@ void main() {
     expect(names(await sent(c)), ['session_start']);
   });
 
+  List<List<Object?>> repeats(List<Map<String, Object?>> events) => [
+        for (final e in events)
+          if (e['name'] == HintDotClient.errorRepeatEvent) [e['error_event_id'], e['repeats']]
+      ];
+
+  /* Scenario E14. */
+  test('an error that comes again is counted once a minute, as the total of the session', () async {
+    final c = client()..start();
+    c.reportError('RangeError', 'once', '');
+    for (var frame = 0; frame < 200; frame++) {
+      c.reportError('StateError', 'boom', '');
+    }
+    final last = clock.utcNow;
+    expect(repeats(await sent(c)), isEmpty, reason: 'not before the minute');
+
+    clock.advance(HintDotClient.repeatInterval);
+    await c.tick();
+    final events = await sent(c);
+    final error = events.firstWhere((e) => e['name'] == 'error' && props(e)['type'] == 'StateError')['event_id'];
+    expect(repeats(events), [
+      [error, 199]
+    ]);
+    expect(events.firstWhere((e) => e['name'] == HintDotClient.errorRepeatEvent)['client_timestamp'],
+        HintDotEvent.iso(last));
+
+    clock.advance(HintDotClient.repeatInterval);
+    await c.tick();
+    expect(repeats(await sent(c)), hasLength(1), reason: 'nothing came again');
+
+    c.reportError('StateError', 'boom', '');
+    clock.advance(HintDotClient.repeatInterval);
+    await c.tick();
+    expect(repeats(await sent(c)).last, [error, 200]);
+  });
+
+  /* Scenario E15. */
+  test('a known error is counted past the cap', () async {
+    final c = client()..start();
+    for (var i = 0; i < 60; i++) {
+      c.reportError('Error$i', 'boom', '');
+    }
+    c.reportError('Error0', 'boom', '');
+    c.reportError('Error59', 'boom', '');
+    c.quit();
+    final events = [
+      for (final file in Directory('${c.directory}/queue').listSync().whereType<File>())
+        for (final line in file.readAsLinesSync()) (jsonDecode(line) as Map).cast<String, Object?>()
+    ];
+    expect(repeats(events), [
+      [events.firstWhere((e) => e['name'] == 'error')['event_id'], 1]
+    ]);
+  });
+
+  /* Scenarios E16 and E17. */
+  test('the count goes when the app leaves the front and before the end, without a number of its own', () async {
+    final c = client()..start();
+    c.reportError('StateError', 'boom', '');
+    c.reportError('StateError', 'boom', '');
+    await c.setActive(false);
+    expect(repeats(await sent(c)).map((r) => r[1]), [1]);
+
+    c.reportError('StateError', 'boom', '');
+    clock.advance(const Duration(minutes: 31));
+    await c.setActive(true);
+    final events = await sent(c);
+    expect(repeats(events).map((r) => r[1]), [1, 2]);
+    final end = names(events).indexOf('session_end');
+    expect(events[end - 1]['name'], HintDotClient.errorRepeatEvent);
+    final numbers = [
+      for (final e in events.take(end + 1))
+        if (e['name'] != HintDotClient.errorRepeatEvent) e['seq']
+    ];
+    expect(numbers, List.generate(numbers.length, (i) => i));
+  });
+
+  /* Scenario E17. */
+  test('the count puts no heartbeat off', () async {
+    final c = client()..start();
+    c.reportError('StateError', 'boom', '');
+    for (var second = 0; second < 95; second++) {
+      clock.advance(const Duration(seconds: 1));
+      c.reportError('StateError', 'boom', '');
+      await c.tick();
+    }
+    final events = await sent(c);
+    expect(repeats(events), hasLength(1));
+    expect(names(events).where((n) => n == 'heartbeat'), hasLength(3));
+  });
+
+  /* Scenario E18. */
+  test('a no drops the count with everything else', () async {
+    final c = client(mode: HintDotMode.full)..start();
+    c.setConsent(true);
+    c.reportError('StateError', 'boom', '');
+    c.reportError('StateError', 'boom', '');
+    c.setConsent(false);
+    clock.advance(HintDotClient.repeatInterval);
+    await c.tick();
+    await c.setActive(false);
+    expect(c.queue.count(), 0);
+  });
+
   test('more than fifty distinct errors in a session are capped', () async {
     final c = client()..start();
     for (var i = 0; i < 60; i++) {

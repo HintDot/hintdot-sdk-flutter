@@ -26,6 +26,8 @@ final class HintDotEvent {
     this.frames = const [],
     this.log = '',
     this.text,
+    this.errorEventId,
+    this.repeats = 0,
   });
 
   /// A UUID v7 chosen here, so the server can drop a resent copy.
@@ -89,6 +91,13 @@ final class HintDotEvent {
   /// Null for every other event, and then not sent.
   final String? text;
 
+  /// For an `error_repeat` only: the [eventId] of the error that came again. Null for every other event, and
+  /// then neither it nor [repeats] is sent.
+  final String? errorEventId;
+
+  /// How many times that error came after the first, in the whole session so far.
+  final int repeats;
+
   /// The event as one line of JSON, without a line break.
   String toJson() => jsonEncode({
         'event_id': eventId,
@@ -112,6 +121,8 @@ final class HintDotEvent {
         if (frames.isNotEmpty) 'frames': [for (final frame in frames) frame.toJson()],
         if (log.isNotEmpty) 'log': log,
         if (text != null) 'text': text,
+        if (errorEventId != null) 'error_event_id': errorEventId,
+        if (errorEventId != null) 'repeats': repeats,
       });
 
   /// A UTC time as the server reads it: ISO-8601 with milliseconds and `Z`.
