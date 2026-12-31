@@ -89,15 +89,16 @@ build_id: 'bca64abfdfcc84d231bb8f1ccdbfbd8d'
 
   group('ErrorFilter', () {
     test('one error per frame per session, and the message decides without a frame', () {
+      final now = DateTime.utc(2026);
       final filter = ErrorFilter();
       final frames = StackParser().parse(_trace);
-      expect(filter.admit('StateError', 'No element 4', frames), isTrue);
-      expect(filter.admit('StateError', 'No element 5', frames), isFalse, reason: 'the same frame');
-      expect(filter.admit('RangeError', 'No element 4', frames), isTrue, reason: 'another type');
-      expect(filter.admit('Exception', 'slot 3 failed', const []), isTrue);
-      expect(filter.admit('Exception', 'slot 4 failed', const []), isFalse, reason: 'the masked message');
+      expect(filter.admit('StateError', 'No element 4', frames, now), isNotNull);
+      expect(filter.admit('StateError', 'No element 5', frames, now), isNull, reason: 'the same frame');
+      expect(filter.admit('RangeError', 'No element 4', frames, now), isNotNull, reason: 'another type');
+      expect(filter.admit('Exception', 'slot 3 failed', const [], now), isNotNull);
+      expect(filter.admit('Exception', 'slot 4 failed', const [], now), isNull, reason: 'the masked message');
       filter.reset();
-      expect(filter.admit('StateError', 'No element 4', frames), isTrue, reason: 'a new session');
+      expect(filter.admit('StateError', 'No element 4', frames, now), isNotNull, reason: 'a new session');
     });
   });
 }

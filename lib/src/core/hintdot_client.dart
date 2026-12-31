@@ -90,6 +90,14 @@ final class HintDotClient {
   /// The event that opens a screen (`SdkEventNames.SCREEN_VIEW`).
   static const screenViewEvent = 'screen_view';
 
+  /// The event that says how often an error came again in its session: the error's `event_id` as
+  /// `error_event_id` and the total so far as `repeats`. The server keeps it apart from the app's events.
+  static const errorRepeatEvent = 'error_repeat';
+
+  /// How often [errorRepeatEvent] is sent while errors go on. Also when the app leaves the front and at the
+  /// session's end, so a killed app loses at most this much of the count.
+  static const repeatInterval = Duration(minutes: 1);
+
   /// The event of a freeze the app came back from, with `duration_ms`.
   static const freezeEvent = 'freeze';
 
@@ -133,6 +141,7 @@ final class HintDotClient {
   bool _closed = false;
   DateTime _lastSave = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
   DateTime _lastEmit = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+  DateTime _lastRepeats = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
   String _screen = '';
   int _screenEngagedAt = 0;
   final LogTail _logTail = LogTail();
@@ -274,10 +283,11 @@ final class HintDotClient {
     final frames = _parser.parse(sent);
     final cutType = EventRules.cut(type, EventRules.maxValueLength);
     final cutMessage = EventRules.cut(message, EventRules.maxValueLength);
-    if (!_errors.admit(cutType, cutMessage, frames)) {
+    final error = _errors.admit(cutType, cutMessage, frames, now);
+    if (error == null) {
       return;
     }
-    _trackLocked('error', {'message': cutMessage, 'type': cutType}, now, stack: sent, frames: frames);
+    error.eventId = _trackLocked('error', {'message': cutMessage, 'type': cutType}, now, stack: sent, frames: frames);
   }
 
   /// Sends a message the user wrote in the app's own form, with the category the user picked. It goes with the next
@@ -479,6 +489,7 @@ final class HintDotClient {
       _dispatcher.flush();
     } else if (!active && _tracker.current != null) {
       if (wasActive) {
+        _queueRepeats(_tracker.current!.id, now);
         _heartbeat(false, now);
       }
       _saveSession(now);
@@ -514,6 +525,9 @@ final class HintDotClient {
     }
     if (_tracker.current != null && now.difference(_lastSave) >= saveInterval) {
       _saveSession(now);
+    }
+    if (_tracker.current != null && now.difference(_lastRepeats) >= repeatInterval) {
+      _queueRepeats(_tracker.current!.id, now);
     }
     if (_tracker.active && _tracker.current != null && now.difference(_lastEmit) >= heartbeatInterval) {
       _heartbeat(true, now);
@@ -653,11 +667,37 @@ final class HintDotClient {
     _dispatcher.flush();
   }
 
-  void _trackLocked(String name, Map<String, Object?> props, DateTime now,
+  /*
+   * Queues how often each error of the session came again, for those that did since the last time: the total, so a
+   * lost event is made good by the next one. It takes no number in the session and does not put the heartbeat off,
+   * since the server stores it apart from the session's events and would take the session for silent.
+   */
+  void _queueRepeats(String sessionId, DateTime now) {
+    _lastRepeats = now;
+    for (final error in _errors.takeRepeats()) {
+      final event = HintDotEvent(
+        eventId: UuidV7.create(now, _host.random),
+        name: errorRepeatEvent,
+        clientTime: error.lastAt,
+        installId: _state.installId,
+        anonId: _anonIdFor(error.lastAt),
+        sessionId: sessionId,
+        seq: 0,
+        appVersion: null,
+        platform: null,
+        errorEventId: error.eventId,
+        repeats: error.repeats,
+      );
+      queue.append(event.toJson(), essential: false);
+    }
+  }
+
+  /* Queues an event of the open session, a new one when none is. Returns its id. */
+  String _trackLocked(String name, Map<String, Object?> props, DateTime now,
       {String stack = '', List<StackFrame> frames = const []}) {
     _ensureSession(now);
     final current = _tracker.current!;
-    _emit(name, props, now, current.id, _tracker.nextSeq(), stack: stack, frames: frames);
+    return _emit(name, props, now, current.id, _tracker.nextSeq(), stack: stack, frames: frames);
   }
 
   void _ensureSession(DateTime now) {
@@ -673,6 +713,7 @@ final class HintDotClient {
   void _startSession(DateTime now) {
     _tracker.begin(UuidV7.create(now, _host.random), now);
     _errors.reset();
+    _lastRepeats = now;
     _freezes = 0;
     Map<String, Object?> device;
     try {
@@ -773,6 +814,7 @@ final class HintDotClient {
     if (ended == null) {
       return;
     }
+    _queueRepeats(ended.id, _host.clock.utcNow);
     _emit('session_end', _sessionEndProps(ended, at, reason), at, ended.id, ended.nextSeq);
     _state.session = null;
     _save();
@@ -784,7 +826,7 @@ final class HintDotClient {
     _lastSave = now;
   }
 
-  void _emit(String name, Map<String, Object?> props, DateTime at, String sessionId, int seq,
+  String _emit(String name, Map<String, Object?> props, DateTime at, String sessionId, int seq,
       {String stack = '', List<StackFrame> frames = const [], String? screen, String log = '', String? text}) {
     final event = HintDotEvent(
       eventId: UuidV7.create(_host.clock.utcNow, _host.random),
@@ -809,6 +851,7 @@ final class HintDotClient {
     );
     _lastEmit = _host.clock.utcNow;
     queue.append(event.toJson(), essential: EventQueue.isEssential(name));
+    return event.eventId;
   }
 
   /*

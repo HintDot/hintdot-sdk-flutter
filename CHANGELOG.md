@@ -1,3 +1,9 @@
+## 0.1.0-rc.7
+
+* **How often an error came:** an error thrown again and again is still sent once per session, and HintDot now shows
+  how many times it came in each session. The count goes about once a minute, when the app leaves the front and at the session's
+  end.
+
 ## 0.1.0-rc.6
 
 * **Why Android closed the app:** on Android 11 and later the next launch reads the system's own reason. A session the
